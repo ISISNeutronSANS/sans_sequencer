@@ -1,0 +1,206 @@
+"""Table model over the Sequence's sample pool. Drag source for the sequence editor."""
+from __future__ import annotations
+
+from collections import Counter
+from typing import Callable, List, Optional
+
+from PySide6.QtCore import QAbstractTableModel, QMimeData, QModelIndex, Qt, Signal
+from PySide6.QtGui import QBrush, QColor, QFont
+
+from ..models import Duration, DurationUnit, RunType, Sample, Sequence, normalize_rack
+from .formatting import UNIT_LABELS, format_number
+from .sequence_model import SAMPLE_MIME, encode_ids
+
+COL_NAME, COL_RACK, COL_POSITION, COL_VALUE, COL_UNIT, COL_TYPE, COL_USED = range(7)
+HEADERS = ["Name", "Rack", "Position", "Duration", "Unit", "Type", "Used"]
+_LABEL_TO_UNIT = {label: unit for unit, label in UNIT_LABELS.items()}
+
+
+class SamplesTableModel(QAbstractTableModel):
+    changed = Signal()  # a sample's details were edited / added / removed
+
+    def __init__(self, sequence: Optional[Sequence] = None, parent=None) -> None:
+        super().__init__(parent)
+        self._sequence = sequence or Sequence()
+        self._ids: List[str] = list(self._sequence.samples)
+        self._usage_provider: Callable[[], Counter] = Counter
+        self._usage: Counter = Counter()
+        self._locked = False
+
+    # ------------------------------------------------------------------ binding
+
+    def set_sequence(self, sequence: Sequence) -> None:
+        self.beginResetModel()
+        self._sequence = sequence
+        self._ids = list(sequence.samples)
+        self._usage = self._usage_provider()
+        self.endResetModel()
+
+    def set_usage_provider(self, provider: Callable[[], Counter]) -> None:
+        self._usage_provider = provider
+        self.refresh_usage()
+
+    def refresh(self) -> None:
+        """Re-read every cell."""
+        if self._ids:
+            self.dataChanged.emit(self.index(0, 0), self.index(len(self._ids) - 1, len(HEADERS) - 1))
+
+    def refresh_usage(self) -> None:
+        self._usage = self._usage_provider()
+        if self._ids:
+            self.dataChanged.emit(self.index(0, COL_USED), self.index(len(self._ids) - 1, COL_USED))
+
+    def set_locked(self, locked: bool) -> None:
+        self._locked = locked
+
+    def sample_at(self, row: int) -> Optional[Sample]:
+        if 0 <= row < len(self._ids):
+            return self._sequence.samples.get(self._ids[row])
+        return None
+
+    def sample_ids_for_rows(self, rows: List[int]) -> List[str]:
+        return [self._ids[r] for r in sorted(set(rows)) if 0 <= r < len(self._ids)]
+
+    def row_for_sample(self, sample_id: str) -> int:
+        try:
+            return self._ids.index(sample_id)
+        except ValueError:
+            return -1
+
+    # ------------------------------------------------------------- pool edits
+
+    def add_samples(self, samples: List[Sample]) -> None:
+        if not samples:
+            return
+        first = len(self._ids)
+        self.beginInsertRows(QModelIndex(), first, first + len(samples) - 1)
+        for sample in samples:
+            self._sequence.add_sample(sample)
+            self._ids.append(sample.id)
+        self.endInsertRows()
+        self.changed.emit()
+
+    def remove_samples(self, sample_ids: List[str]) -> None:
+        for sample_id in sample_ids:
+            row = self.row_for_sample(sample_id)
+            if row < 0:
+                continue
+            self.beginRemoveRows(QModelIndex(), row, row)
+            del self._ids[row]
+            self._sequence.samples.pop(sample_id, None)
+            self.endRemoveRows()
+        self.refresh_usage()
+        self.changed.emit()
+
+    # ------------------------------------------------------------- Qt model API
+
+    def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
+        return 0 if parent.isValid() else len(self._ids)
+
+    def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:
+        return len(HEADERS)
+
+    def headerData(self, section: int, orientation, role=Qt.DisplayRole):
+        if role != Qt.DisplayRole:
+            return None
+        if orientation == Qt.Horizontal:
+            return HEADERS[section] if 0 <= section < len(HEADERS) else None
+        return str(section + 1)
+
+    def flags(self, index: QModelIndex):
+        if not index.isValid():
+            return Qt.NoItemFlags
+        flags = Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsDragEnabled
+        if index.column() != COL_USED and not self._locked:
+            flags |= Qt.ItemIsEditable
+        return flags
+
+    def data(self, index: QModelIndex, role=Qt.DisplayRole):
+        sample = self.sample_at(index.row()) if index.isValid() else None
+        if sample is None:
+            return None
+        col = index.column()
+        if role in (Qt.DisplayRole, Qt.EditRole):
+            if col == COL_NAME:
+                return sample.name
+            if col == COL_RACK:
+                return sample.rack
+            if col == COL_POSITION:
+                return sample.rack_position
+            if col == COL_VALUE:
+                return format_number(sample.duration.value)
+            if col == COL_UNIT:
+                return UNIT_LABELS[sample.duration.unit]
+            if col == COL_TYPE:
+                return sample.run_type.value
+            if col == COL_USED:
+                count = self._usage.get(sample.id, 0)
+                return f"\u00d7{count}" if count else ""
+        if role == Qt.TextAlignmentRole and col in (COL_RACK, COL_POSITION, COL_VALUE, COL_USED):
+            return int(Qt.AlignRight | Qt.AlignVCenter)
+        if role == Qt.FontRole and col == COL_USED and self._usage.get(sample.id, 0) > 1:
+            font = QFont()
+            font.setBold(True)
+            return font
+        if role == Qt.ForegroundRole and col == COL_USED and self._usage.get(sample.id, 0) > 1:
+            return QBrush(QColor("#b26a00"))
+        if role == Qt.ToolTipRole:
+            if col == COL_RACK:
+                return (
+                    "Sample rack holding this sample. Each rack has its own temperature control:\n"
+                    "the sample is measured at its rack's setpoint (set by Temperature steps)."
+                )
+            count = self._usage.get(sample.id, 0)
+            usage = f"Used {count} time{'s' if count != 1 else ''} in the sequence" if count else "Not yet used in the sequence"
+            row_note = f"\nImported from spreadsheet row {sample.source_row + 2}" if sample.source_row is not None else ""
+            return f"Rack {sample.rack}, position {sample.rack_position}\n{usage}{row_note}\nDrag into the sequence to add a run."
+        return None
+
+    def setData(self, index: QModelIndex, value, role=Qt.EditRole) -> bool:
+        sample = self.sample_at(index.row()) if index.isValid() else None
+        if sample is None:
+            return False
+        col = index.column()
+        if role != Qt.EditRole or self._locked:
+            return False
+        text = str(value).strip() if value is not None else ""
+        try:
+            if col == COL_NAME:
+                if not text:
+                    return False
+                sample.name = text
+            elif col == COL_RACK:
+                if not text:
+                    return False
+                sample.rack = normalize_rack(text)
+            elif col == COL_POSITION:
+                if not text:
+                    return False
+                sample.rack_position = text
+            elif col == COL_VALUE:
+                sample.duration = Duration(float(text), sample.duration.unit)
+            elif col == COL_UNIT:
+                unit = _LABEL_TO_UNIT.get(text) or DurationUnit(text)
+                sample.duration = Duration(sample.duration.value, unit)
+            elif col == COL_TYPE:
+                sample.run_type = RunType(text.upper())
+            else:
+                return False
+        except ValueError:
+            return False
+        self.dataChanged.emit(index, index)
+        self.changed.emit()
+        return True
+
+    # ------------------------------------------------------------ drag source
+
+    def mimeTypes(self) -> List[str]:
+        return [SAMPLE_MIME]
+
+    def mimeData(self, indexes) -> QMimeData:
+        mime = QMimeData()
+        mime.setData(SAMPLE_MIME, encode_ids(self.sample_ids_for_rows([i.row() for i in indexes])))
+        return mime
+
+    def supportedDragActions(self):
+        return Qt.CopyAction

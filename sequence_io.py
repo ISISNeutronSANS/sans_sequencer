@@ -1,0 +1,228 @@
+"""JSON save/load of a Sequence (the planning document, not the generated script).
+
+Schema history (older files are upgraded on load):
+  v1  temperature was a per-sample field; no racks.
+  v2  temperature moved to SampleEnvironmentBlock (one value); "done" was a
+      per-sample flag.
+  v3  samples belong to a rack; environment blocks hold one setpoint per rack;
+      "done" is per sequence step (SampleBlock). Racks were named "1" / "2".
+  v4  racks are named after the sample-changer row: "T" (top) / "B" (bottom);
+      run type may also be "SANS/TRANS". Older rack names are converted on load
+      ("1" -> "T", "2" -> "B").
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from .instruments.base import load_profile
+from .models import (
+    DEFAULT_RACKS,
+    Block,
+    Duration,
+    DurationUnit,
+    LoopBlock,
+    RunType,
+    Sample,
+    SampleBlock,
+    SampleEnvironmentBlock,
+    Sequence,
+    SetupConfig,
+    WaitBlock,
+    normalize_rack,
+    rack_names,
+)
+
+SCHEMA_VERSION = 4
+_READABLE_VERSIONS = (1, 2, 3, 4)
+FILE_FILTER = "SANS sequence (*.sansseq.json);;JSON (*.json)"
+
+
+def sequence_to_dict(sequence: Sequence) -> Dict[str, Any]:
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "setup": {
+            "instrument_name": sequence.setup.instrument_name,
+            "dae_settings": sequence.setup.dae_settings,
+            "detector_distances": sequence.setup.detector_distances,
+            "rack_init_options": sequence.setup.rack_init_options,
+            "rack_temperature_blocks": sequence.setup.rack_temperature_blocks,
+            "rack_position_formats": sequence.setup.rack_position_formats,
+            "run_mode_blocks": sequence.setup.run_mode_blocks,
+        },
+        "samples": [_sample_to_dict(s) for s in sequence.samples.values()],
+        "blocks": [_block_to_dict(b) for b in sequence.blocks],
+    }
+
+
+def sequence_from_dict(data: Dict[str, Any]) -> Sequence:
+    version = data.get("schema_version")
+    if version not in _READABLE_VERSIONS:
+        raise ValueError(f"unsupported sequence schema_version {version!r} (expected {SCHEMA_VERSION})")
+    setup = _setup_from_dict(data.get("setup", {}))
+    sequence = Sequence(setup=setup, schema_version=SCHEMA_VERSION)
+    legacy_temperatures: Dict[str, Optional[float]] = {}
+    legacy_done: set = set()
+    for sample_data in data.get("samples", []):
+        sample = _sample_from_dict(sample_data)
+        legacy_temperatures[sample.id] = sample_data.get("temperature")
+        if sample_data.get("done"):
+            legacy_done.add(sample.id)
+        sequence.add_sample(sample)
+    racks = rack_names(setup)
+    sequence.blocks = [_block_from_dict(b, sequence, racks) for b in data.get("blocks", [])]
+    if version == 1:
+        _migrate_v1_temperatures(sequence.blocks, sequence.samples, legacy_temperatures, {})
+    if version == 2 and legacy_done:
+        # v2 "done" applied to every step of the sample: keep that meaning
+        _mark_done(sequence.blocks, legacy_done)
+    return sequence
+
+
+def _setup_from_dict(setup_data: Dict[str, Any]) -> SetupConfig:
+    instrument = setup_data.get("instrument_name", "")
+    profile = load_profile(instrument)
+    racks = setup_data.get("rack_temperature_blocks")
+    if racks is None:  # pre-v3 file: take the racks from the instrument profile
+        racks = dict(profile.rack_temperature_blocks) if profile else {}
+    formats = setup_data.get("rack_position_formats")
+    if formats is None:
+        formats = dict(profile.rack_position_formats) if profile else {}
+    modes = setup_data.get("run_mode_blocks")
+    if modes is None:
+        modes = {k: dict(v) for k, v in profile.run_mode_blocks.items()} if profile else {}
+    return SetupConfig(
+        instrument_name=instrument,
+        dae_settings=dict(setup_data.get("dae_settings", {})),
+        detector_distances=dict(setup_data.get("detector_distances", {})),
+        rack_init_options=dict(setup_data.get("rack_init_options", {})),
+        rack_temperature_blocks={normalize_rack(k): v for k, v in racks.items()},
+        rack_position_formats={normalize_rack(k): v for k, v in formats.items()},
+        run_mode_blocks={str(k): dict(v or {}) for k, v in modes.items()},
+    )
+
+
+def _migrate_v1_temperatures(
+    blocks: List[Block],
+    samples: Dict[str, Sample],
+    temperatures: Dict[str, Optional[float]],
+    current: Dict[str, float],
+) -> None:
+    """v1 stored a temperature on each sample. Re-express that as a
+    SampleEnvironmentBlock (for the sample's rack) inserted before each sample
+    step whose temperature differs from the rack's setpoint in effect."""
+    i = 0
+    while i < len(blocks):
+        block = blocks[i]
+        if isinstance(block, LoopBlock):
+            # Each iteration starts at whatever the previous one ended with, so
+            # inside a loop (and right after it) setpoints are unknown: forget
+            # them, which makes the first temperature-bearing sample re-set it.
+            current.clear()
+            _migrate_v1_temperatures(block.children, samples, temperatures, current)
+            current.clear()
+        elif isinstance(block, SampleBlock):
+            wanted = temperatures.get(block.sample_id)
+            rack = samples[block.sample_id].rack
+            if wanted is not None and current.get(rack) != wanted:
+                blocks.insert(i, SampleEnvironmentBlock({rack: float(wanted)}))
+                current[rack] = wanted
+                i += 1
+        i += 1
+
+
+def _mark_done(blocks: List[Block], sample_ids: set) -> None:
+    for block in blocks:
+        if isinstance(block, SampleBlock) and block.sample_id in sample_ids:
+            block.done = True
+        elif isinstance(block, LoopBlock):
+            _mark_done(block.children, sample_ids)
+
+
+def save_sequence(sequence: Sequence, path: str | Path) -> None:
+    Path(path).write_text(json.dumps(sequence_to_dict(sequence), indent=2), encoding="utf-8")
+
+
+def load_sequence(path: str | Path) -> Sequence:
+    return sequence_from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
+
+
+def _sample_to_dict(sample: Sample) -> Dict[str, Any]:
+    return {
+        "id": sample.id,
+        "name": sample.name,
+        "rack": sample.rack,
+        "rack_position": sample.rack_position,
+        "duration": _duration_to_dict(sample.duration),
+        "run_type": sample.run_type.value,
+        "source_row": sample.source_row,
+        "raw": sample.raw,
+    }
+
+
+def _sample_from_dict(data: Dict[str, Any]) -> Sample:
+    return Sample(
+        id=data["id"],
+        name=data["name"],
+        rack=normalize_rack(data.get("rack") or DEFAULT_RACKS[0]),
+        rack_position=data["rack_position"],
+        duration=_duration_from_dict(data["duration"]),
+        run_type=RunType(data["run_type"]),
+        source_row=data.get("source_row"),
+        raw=dict(data.get("raw") or {}),
+    )
+
+
+def _block_to_dict(block: Block) -> Dict[str, Any]:
+    if isinstance(block, SampleBlock):
+        return {"type": "sample", "id": block.id, "sample_id": block.sample_id, "done": block.done}
+    if isinstance(block, LoopBlock):
+        return {
+            "type": "loop",
+            "id": block.id,
+            "repeat_count": block.repeat_count,
+            "children": [_block_to_dict(c) for c in block.children],
+        }
+    if isinstance(block, SampleEnvironmentBlock):
+        return {
+            "type": "environment",
+            "id": block.id,
+            "setpoints": dict(block.setpoints),
+            "equilibration": _duration_to_dict(block.equilibration),
+        }
+    if isinstance(block, WaitBlock):
+        return {"type": "wait", "id": block.id, "duration": _duration_to_dict(block.duration)}
+    raise TypeError(f"unknown block type: {type(block)!r}")
+
+
+def _duration_to_dict(duration: Optional[Duration]) -> Optional[Dict[str, Any]]:
+    return None if duration is None else {"value": duration.value, "unit": duration.unit.value}
+
+
+def _duration_from_dict(data: Optional[Dict[str, Any]]) -> Optional[Duration]:
+    return None if not data else Duration(data["value"], DurationUnit(data["unit"]))
+
+
+def _block_from_dict(data: Dict[str, Any], sequence: Sequence, racks: List[str]) -> Block:
+    kind = data.get("type")
+    if kind == "sample":
+        if data["sample_id"] not in sequence.samples:
+            raise ValueError(f"block {data.get('id')!r} references unknown sample {data['sample_id']!r}")
+        block: Block = SampleBlock(data["sample_id"], done=bool(data.get("done", False)))
+    elif kind == "loop":
+        children: List[Block] = [_block_from_dict(c, sequence, racks) for c in data.get("children", [])]
+        block = LoopBlock(children=children, repeat_count=int(data["repeat_count"]))
+    elif kind == "environment":
+        if "setpoints" in data:
+            setpoints = {normalize_rack(k): float(v) for k, v in data["setpoints"].items()}
+        else:  # v2: one temperature for the whole sample environment -> every rack
+            setpoints = {rack: float(data["temperature"]) for rack in racks}
+        block = SampleEnvironmentBlock(setpoints, _duration_from_dict(data.get("equilibration")))
+    elif kind == "wait":
+        block = WaitBlock(_duration_from_dict(data["duration"]))
+    else:
+        raise ValueError(f"unknown block type {kind!r}")
+    if data.get("id"):
+        block.id = data["id"]
+    return block

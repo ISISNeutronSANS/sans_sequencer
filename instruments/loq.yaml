@@ -1,0 +1,37 @@
+# PLACEHOLDER profile -- ranges and defaults must be confirmed with the
+# LOQ instrument scientists before live use.
+name: LOQ
+description: ISIS LOQ small-angle scattering instrument
+# No transmission monitor on the beamstop: every sample needs a separate TRANS run.
+beamstop_transmission_monitor: false
+temperature_range: [-10.0, 120.0]
+dae_settings:
+  wiring_table: ""
+  detector_table: ""
+  spectra_table: ""
+  period_count: 1
+detector_distances:
+  rear_detector_mm: 4000
+rack_init_options:
+  rack_type: ""
+  # block that moves the sample changer to a named position (motion set-point lookup)
+  sample_changer_block: SamplePos
+# Sample-changer position names per rack: "{position}" is the slot entered for
+# the sample (e.g. A..T, 1W..14W). The changer's rows are named ...T (top) and
+# ...B (bottom), so the racks are named after them: rack T = top row, rack B = bottom row.
+# CHECK on the instrument (Instrument setup -> "Check instrument...").
+rack_position_formats:
+  T: "{position}T"
+  B: "{position}B"
+# Blocks to set before each SANS / TRANS / SANS/TRANS run, e.g. to move a transmission
+# monitor in for TRANS. Empty = no change. Values must be confirmed with the
+# instrument scientists before use, e.g.  TRANS: {M4Trans: "IN"}
+run_mode_blocks:
+  SANS: {}
+  TRANS: {}
+  "SANS/TRANS": {}
+# One entry per sample rack (PLACEHOLDER block names). No genie_instrument is
+# configured for LOQ, so live runs are not available for it.
+rack_temperature_blocks:
+  T: RACK1_TEMP_SP
+  B: RACK2_TEMP_SP
