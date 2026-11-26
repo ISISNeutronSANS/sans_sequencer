@@ -2,12 +2,12 @@
 
 Samples sit in two racks with independent temperature control: rack T (top
 changer row) holds the calibration samples plus sample A, rack B (bottom row)
-holds sample B. The first Temperature step sets both racks; the second only
-heats rack B.
+holds sample B (2 mm thick). It starts with an Instrument setup step; the
+first Temperature step sets both racks, the second only heats rack B.
 """
 from __future__ import annotations
 
-from .instruments.base import default_setup
+from .instruments.base import default_setup, default_setup_block
 from .models import (
     Duration,
     DurationUnit,
@@ -32,8 +32,8 @@ def build_example_sequence() -> Sequence:
         Sample("Water", "B", Duration(5, DurationUnit.MINUTES), RunType.SANS, rack="T"),
         Sample("Sample A", "C", Duration(10, DurationUnit.UAMPS), RunType.SANS, rack="T"),
         Sample("Sample A", "C", Duration(60, DurationUnit.SECONDS), RunType.TRANS, rack="T"),
-        Sample("Sample B", "A", Duration(10, DurationUnit.UAMPS), RunType.SANS, rack="B"),
-        Sample("Sample B", "A", Duration(60, DurationUnit.SECONDS), RunType.TRANS, rack="B"),
+        Sample("Sample B", "A", Duration(10, DurationUnit.UAMPS), RunType.SANS, rack="B", thickness=2.0),
+        Sample("Sample B", "A", Duration(60, DurationUnit.SECONDS), RunType.TRANS, rack="B", thickness=2.0),
     ]
     for s in samples:
         seq.add_sample(s)
@@ -42,7 +42,10 @@ def build_example_sequence() -> Sequence:
     def measure_ab():
         return [SampleBlock(a_t.id), SampleBlock(a.id), SampleBlock(b_t.id), SampleBlock(b.id)]
 
+    setup = default_setup_block("LARMOR")
+    setup.width, setup.height = 6.0, 8.0
     seq.blocks = [
+        setup,
         SampleEnvironmentBlock({"T": 25.0, "B": 25.0}, equilibration=Duration(5, DurationUnit.MINUTES)),
         SampleBlock(empty.id),
         SampleBlock(water.id),

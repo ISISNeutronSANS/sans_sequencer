@@ -10,9 +10,9 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Dict, Iterator, List, Optional, Tuple, Union
 
-from .models import Block, LoopBlock, Sample, SampleBlock, SampleEnvironmentBlock, WaitBlock
+from .models import LEAF_BLOCK_TYPES, Block, InstrumentSetupBlock, LoopBlock, Sample, SampleBlock, SampleEnvironmentBlock, WaitBlock
 
-LeafBlock = Union[SampleBlock, SampleEnvironmentBlock, WaitBlock]
+LeafBlock = Union[SampleBlock, SampleEnvironmentBlock, WaitBlock, InstrumentSetupBlock]
 
 
 @dataclass(frozen=True)
@@ -33,7 +33,7 @@ def iter_steps(blocks: List[Block]) -> Iterator[Step]:
 
 def _walk(blocks: List[Block], loop_path: Tuple[Tuple[LoopBlock, int], ...]) -> Iterator[Step]:
     for block in blocks:
-        if isinstance(block, (SampleBlock, SampleEnvironmentBlock, WaitBlock)):
+        if isinstance(block, LEAF_BLOCK_TYPES):
             yield Step(block=block, loop_path=loop_path)
         elif isinstance(block, LoopBlock):
             for iteration in range(block.repeat_count):

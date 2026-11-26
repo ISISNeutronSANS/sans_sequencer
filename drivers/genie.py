@@ -1,47 +1,63 @@
 """Live genie_python driver for the ISIS SANS instruments (LARMOR, SANS2D, ZOOM).
 
+Data collection goes through the ISIS InstrumentScripts SANS module of the
+instrument (instrument/<name>/sans.py, see drivers/instrument_scripts.py), the
+same do_sans() / do_trans() used in hand-written instrument scripts.
+
 What it does for each sequence call
 -----------------------------------
 do_setup         connects (g.set_instrument(<NDX name>, import_instrument_init=False)),
-                 makes genie raise exceptions instead of printing them, reads the
-                 current configuration and checks that the DAE is in SETUP and that
-                 every block the sequence needs exists. Changes nothing.
-set_sample       cset(<sample changer block>, <position name>) and waits for the
-                 lookup to report that position with all motion stopped.
+                 makes genie raise exceptions instead of printing them, checks that
+                 the DAE is in SETUP and that every block the sequence needs exists,
+                 and imports the instrument scripts. Changes nothing.
+instrument_setup an Instrument setup step: DAE modes / aperture / default thickness
+                 for the following runs; sample geometry -> change_sample_par;
+                 extra commands run in the instrument-scripts namespace.
 set_temperature  cset(<rack's setpoint block>, value). Equilibration is the
                  sequence's own Wait / equilibration time.
 run_sans/_trans/_sans_trans
-                 optional mode blocks (run_mode_blocks), change_title, begin, count
-                 until the requested time (DAE:RUNDURATION, so paused time is not
-                 counted) or uamp-hours (g.get_uamps), then end.
+                 do_sans() / do_trans() *without a time*: the instrument scripts set
+                 the instrument up for the run (transmission monitor in/out, DAE
+                 tables for the DAE mode, aperture, title, sample-changer move,
+                 thickness, extra block moves) but do not count. The driver then
+                 starts the run with the scripts' own begin (obj._begin, which
+                 honours custom begins of e.g. polarised modes), counts until the
+                 requested time (DAE:RUNDURATION, so paused time is not counted) or
+                 uamp-hours, and ends it with obj._end().
 wait_for         plain wall-clock wait, then logs the rack temperature readbacks.
 adopt_run        crash recovery: the run begun before the crash is still counting
                  (do_setup checked its run number); wait for its target, then end it.
 
 Pause / Skip / Abort
 --------------------
-genie's own waitfor_* calls cannot be interrupted, so every wait here is a
-short polling loop that calls `should_abort()`:
+genie's own waitfor_* calls cannot be interrupted, so counting is a short
+polling loop that calls `should_abort()`:
   * pausing the sequence pauses the DAE run that is counting (on_pause), and
     resuming the sequence resumes it (on_resume);
-  * Skip step / Skip loop / Abort end the current run early with g.end(), so
-    the data counted so far is saved; a run is never left counting
-    (on_run_finished ends it if anything went wrong) -- except when the GUI
-    has crashed (on_abandon): then the run is deliberately left counting so
-    the restarted sequencer can pick it up without losing beam time.
+  * Skip step / Skip loop / Abort end the current run early, so the data
+    counted so far is saved; a run is never left counting (on_run_finished ends
+    it if anything went wrong) -- except when the GUI has crashed (on_abandon):
+    then the run is deliberately left counting so the restarted sequencer can
+    pick it up without losing beam time.
+DAE modes whose instrument script has its own waitfor (e.g. polsans, which
+flips the spin state while counting) are counted by that waitfor instead; it
+cannot be interrupted, so pause / skip / abort take effect when it returns.
+The do_sans / do_trans setup itself (moves, DAE table changes) is not
+interruptible either.
 """
 from __future__ import annotations
 
 import time
 from typing import Any, Callable, Dict, Optional
 
-from ..models import Duration, DurationUnit, SetupConfig, position_name, rack_names
+from ..instruments.base import default_setup_block, load_profile
+from ..models import Duration, DurationUnit, RunType, SetupConfig, position_name, rack_names
 from ..recovery import COUNTING_STATES
-from . import genie_common
+from ..scriptgen import TIME_KEYWORD, format_call, full_title, measure_call
+from . import genie_common, instrument_scripts
 from .base import InstrumentDriver, ShouldAbort
 
 _POLL_SECONDS = 0.5
-_MOVE_TIMEOUT_SECONDS = 600.0
 _BEGIN_TIMEOUT_SECONDS = 120.0
 _COUNTING_STATES = ("RUNNING", "WAITING", "VETOING", "PAUSED", "PAUSING", "RESUMING")  # after begin()
 
@@ -56,8 +72,9 @@ class GenieDriver(InstrumentDriver):
         log: Callable[[str], None] = print,
         instrument: str = "",
         genie: Any = None,
+        scripts_path: str = "",
+        scripts: Any = None,  # an already imported instrument SANS module (tests)
         poll_seconds: float = _POLL_SECONDS,
-        move_timeout: float = _MOVE_TIMEOUT_SECONDS,
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
         **_ignored: Any,
@@ -67,24 +84,26 @@ class GenieDriver(InstrumentDriver):
         self.log = log
         self.instrument = instrument
         self.g = genie if genie is not None else genie_common.load_genie()
+        self.scripts_path = scripts_path
+        self.scripts = scripts
         self.poll_seconds = poll_seconds
-        self.move_timeout = move_timeout
         self._sleep = sleep
         self._clock = clock
         self.setup = SetupConfig()
+        self.settings: Dict[str, Any] = default_setup_block(instrument).settings()
         self.config: Optional[genie_common.InstrumentConfig] = None
-        self._sample_changer = ""
         self._rack_blocks: Dict[str, str] = {}  # rack -> canonical setpoint block name
         self._rack_readbacks: Dict[str, str] = {}  # rack -> readback block name
         self._setpoints: Dict[str, float] = {}  # rack -> last requested temperature
-        self._current_rack: Optional[str] = None
         self._in_run = False
         self._paused_by_us = False
 
     # ------------------------------------------------------------- helpers
 
-    def _cset(self, block: str, value: Any) -> None:
-        self.g.cset(block, value)
+    @property
+    def obj(self):
+        """The instrument-scripts instrument object (Larmor(), Sans2d(), Zoom())."""
+        return getattr(self.scripts, "obj", None)
 
     def _block_value(self, block: str) -> Any:
         try:
@@ -125,13 +144,8 @@ class GenieDriver(InstrumentDriver):
             )
         self.config = genie_common.discover(self.g, self.instrument)
         self.log(f"configuration {self.config.config_name!r}, {len(self.config.blocks)} blocks")
-
-        changer = config.rack_init_options.get("sample_changer_block") or self.config.sample_changer_block
-        if not changer:
-            raise GenieDriverError("no sample changer block configured or found in the configuration")
-        self._sample_changer = self._canonical(str(changer), "sample changer")
         if self.config.positions:
-            self.log(f"sample changer {self._sample_changer!r}: {len(self.config.positions)} named positions")
+            self.log(f"sample changer: {len(self.config.positions)} named positions")
 
         readbacks = {c.setpoint: c.readback for c in self.config.channels}
         for rack in rack_names(config):
@@ -147,8 +161,21 @@ class GenieDriver(InstrumentDriver):
         for mode, blocks in (config.run_mode_blocks or {}).items():
             for block in blocks:
                 self._canonical(block, f"{mode} mode")
-        if any(v not in ("", None, 1) for v in config.dae_settings.values()):
-            self.log("note: DAE settings from the setup panel are not applied automatically", )
+        self._load_scripts()
+
+    def _load_scripts(self) -> None:
+        profile = load_profile(self.instrument)
+        module = profile.scripts_module if profile else f"instrument.{self.instrument.lower()}.sans"
+        if self.scripts is None:
+            path = instrument_scripts.find_scripts_path(self.scripts_path)
+            try:
+                self.scripts = instrument_scripts.load(path, module)
+            except Exception as exc:
+                raise GenieDriverError(f"could not load the instrument scripts ({module}): {exc}") from exc
+            self.log(f"instrument scripts: {module} from {path}")
+        if self.obj is None:
+            raise GenieDriverError(f"{module} has no instrument object")
+        self.log(f"DAE modes: {', '.join(self.obj.enumerate_dae())}")
 
     def _run_number(self) -> Optional[int]:
         try:
@@ -176,35 +203,41 @@ class GenieDriver(InstrumentDriver):
         known = set(self.config.positions) if self.config else set()
         return [n for n in names if known and n not in known]
 
-    # ------------------------------------------------------- sample changer
+    # ------------------------------------------------------- instrument setup
 
-    def set_sample(self, rack: str, position: str, should_abort: ShouldAbort) -> None:
-        target = position_name(self.setup, rack, position)
-        unknown = self.check_positions([target])
-        if unknown:
-            raise GenieDriverError(
-                f"{target!r} (rack {rack} position {position}) is not a position of {self._sample_changer!r}"
-            )
-        self._current_rack = rack
-        self.log(f"moving sample changer to {target!r} (rack {rack} position {position})")
-        self._cset(self._sample_changer, target)
-        self._wait_for_position(target, should_abort)
-
-    def _wait_for_position(self, target: str, should_abort: ShouldAbort) -> None:
-        deadline = self._clock() + self.move_timeout
-        settled = 0
-        while True:
-            if should_abort():
-                self.log("sample move interrupted (motion is not stopped automatically)")
-                return
-            moving = genie_common.read_pv(self.g, "CS:MOT:MOVING", 0)
-            at_target = str(self._block_value(self._sample_changer)).strip() == target
-            settled = settled + 1 if (at_target and not moving) else 0
-            if settled >= 2:  # two consecutive polls: at the position and nothing moving
-                return
-            if self._clock() > deadline:
-                raise GenieDriverError(f"sample changer did not reach {target!r} within {self.move_timeout:.0f} s")
-            self._sleep(self.poll_seconds)
+    def instrument_setup(self, settings: Dict[str, Any], should_abort: ShouldAbort, apply: bool = True) -> None:
+        modes = set(self.obj.enumerate_dae()) if self.obj is not None else set()
+        for key in ("sans_dae", "trans_dae", "sans_trans_dae"):
+            mode = settings.get(key)
+            if mode and modes and mode not in modes:
+                raise GenieDriverError(
+                    f"DAE mode {mode!r} is not defined for {self.instrument} (setup_dae_{mode}); "
+                    f"available: {', '.join(sorted(modes))}"
+                )
+        self.settings = dict(settings)
+        self.log(
+            f"instrument setup: SANS dae {settings.get('sans_dae')!r}, TRANS dae {settings.get('trans_dae')!r}"
+            + (f", aperture {settings['aperture']!r}" if settings.get("aperture") else "")
+            + f", default thickness {settings.get('thickness', 1):g} mm"
+        )
+        if not apply:
+            return
+        for par in ("Geometry", "Width", "Height"):
+            value = settings.get(par.lower())
+            if value in (None, ""):
+                continue
+            text = value if par == "Geometry" else f"{float(value):g}"
+            self.log(f"change_sample_par({par!r}, {text!r})")
+            self.g.change_sample_par(par, text)
+        commands = [c.strip() for c in settings.get("commands") or [] if c.strip()]
+        if commands:
+            namespace = dict(vars(self.scripts)) if self.scripts is not None else {}
+            namespace.setdefault("g", self.g)
+            for command in commands:
+                if should_abort():
+                    return
+                self.log(f"running {command}")
+                exec(compile(command, "<instrument setup>", "exec"), namespace)  # noqa: S102 (instrument commands)
 
     # ---------------------------------------------------------- temperature
 
@@ -213,7 +246,7 @@ class GenieDriver(InstrumentDriver):
         if not block:
             raise GenieDriverError(f"no temperature block configured for rack {rack}")
         self.log(f"rack {rack}: cset({block!r}, {value:g})")
-        self._cset(block, value)
+        self.g.cset(block, value)
         self._setpoints[rack] = value
 
     def _log_readbacks(self) -> None:
@@ -239,43 +272,45 @@ class GenieDriver(InstrumentDriver):
 
     # ---------------------------------------------------------------- runs
 
-    def run_sans(self, duration: Duration, title: str, should_abort: ShouldAbort) -> None:
-        self._count("SANS", duration, title, should_abort)
+    def run_sans(self, rack, position, duration, title, thickness, should_abort) -> None:
+        self._count(RunType.SANS, rack, position, duration, title, thickness, should_abort)
 
-    def run_trans(self, duration: Duration, title: str, should_abort: ShouldAbort) -> None:
-        self._count("TRANS", duration, title, should_abort)
+    def run_trans(self, rack, position, duration, title, thickness, should_abort) -> None:
+        self._count(RunType.TRANS, rack, position, duration, title, thickness, should_abort)
 
-    def run_sans_trans(self, duration: Duration, title: str, should_abort: ShouldAbort) -> None:
+    def run_sans_trans(self, rack, position, duration, title, thickness, should_abort) -> None:
         """SANS + transmission in one run via the beamstop transmission monitor."""
-        self._count("SANS/TRANS", duration, title, should_abort)
+        self._count(RunType.SANS_TRANS, rack, position, duration, title, thickness, should_abort)
 
-    def _full_title(self, title: str) -> str:
-        rack = self._current_rack
-        if rack is not None and rack in self._setpoints:
-            return f"{title} {self._setpoints[rack]:g}C"
-        return title
-
-    def _count(self, mode: str, duration: Duration, title: str, should_abort: ShouldAbort) -> None:
-        for block, value in (self.setup.run_mode_blocks.get(mode) or {}).items():
-            self.log(f"{mode} mode: cset({block!r}, {value!r})")
-            self._cset(block, value)
-            self._wait_for_motion(should_abort)
+    def _count(self, run_type: RunType, rack: str, position: str, duration: Duration, title: str,
+               thickness: Optional[float], should_abort: ShouldAbort) -> None:
+        target = position_name(self.setup, rack, position)
+        if self.check_positions([target]):
+            raise GenieDriverError(f"{target!r} (rack {rack} position {position}) is not a sample-changer position")
+        title = full_title(title, self._setpoints.get(rack))
+        function, kwargs = measure_call(
+            run_type, title, target, None, thickness, self.settings,
+            self.setup.run_mode_blocks.get(run_type.value),
+        )
+        # no time given: the instrument scripts set the run up but do not count
+        self.log(f"{format_call(function, kwargs)}  # set up for {run_type.value}")
+        getattr(self.scripts, function)(**kwargs)
         if should_abort():
+            self.log("run not started (interrupted)")
             return
-        full_title = self._full_title(title)
-        self.g.change_title(full_title)
-        self.log(f"begin {mode} run {full_title!r} for {duration.value:g} {duration.unit.value}")
-        self.g.begin()
+        self.log(f"begin {run_type.value} run {self.g.get_title()!r} for {duration.value:g} {duration.unit.value}")
+        self.obj._begin()
         self._in_run = True
         try:
             self._wait_for_runstate(_COUNTING_STATES, _BEGIN_TIMEOUT_SECONDS, "start counting")
             self._notify_run({
                 "run_number": self._run_number(),
-                "title": full_title,
-                "mode": mode,
+                "title": title,
+                "mode": run_type.value,
+                "dae_mode": getattr(self.obj, "_dae_mode", None),
                 "duration": {"value": duration.value, "unit": duration.unit.value},
             })
-            interrupted = self._wait_for_counts(duration, should_abort)
+            interrupted = self._count_until(duration, should_abort)
         finally:
             self._end_run()
         if interrupted:
@@ -287,6 +322,9 @@ class GenieDriver(InstrumentDriver):
         state = self._runstate()
         if state not in COUNTING_STATES:
             raise GenieDriverError(f"run {info.get('run_number')} is no longer running ({state})")
+        if self.obj is not None and info.get("dae_mode"):
+            # so obj._end() / custom waitfor match the mode the run was begun in
+            self.obj._dae_mode = info["dae_mode"]
         self._in_run = True
         self._paused_by_us = False
         self._notify_run(dict(info))
@@ -298,18 +336,24 @@ class GenieDriver(InstrumentDriver):
                 f"run {info.get('run_number')}: counting to {duration.value:g} {duration.unit.value} "
                 f"(so far {self._counted(duration):.4g})"
             )
-            interrupted = self._wait_for_counts(duration, should_abort)
+            interrupted = self._count_until(duration, should_abort)
         finally:
             self._end_run()
         if interrupted:
             self.log("run ended early (data so far saved)")
 
-    def _wait_for_motion(self, should_abort: ShouldAbort) -> None:
-        deadline = self._clock() + self.move_timeout
-        while genie_common.read_pv(self.g, "CS:MOT:MOVING", 0):
-            if should_abort() or self._clock() > deadline:
-                return
-            self._sleep(self.poll_seconds)
+    def _custom_waitfor(self) -> bool:
+        mode = getattr(self.obj, "_dae_mode", None)
+        return bool(mode) and hasattr(self.obj, f"_waitfor_{mode}")
+
+    def _count_until(self, duration: Duration, should_abort: ShouldAbort) -> bool:
+        """Count to the target; True if cut short by pause-abort/skip."""
+        if self._custom_waitfor():
+            self.log(f"DAE mode {self.obj._dae_mode!r} counts with its own waitfor "
+                     "(pause / skip / abort take effect when it returns)")
+            self.obj._waitfor(**{TIME_KEYWORD[duration.unit]: duration.value})
+            return False
+        return self._wait_for_counts(duration, should_abort)
 
     def _wait_for_runstate(self, states, timeout: float, what: str) -> None:
         deadline = self._clock() + timeout
@@ -338,7 +382,10 @@ class GenieDriver(InstrumentDriver):
         self._in_run = False
         self._paused_by_us = False
         self.log("end run")
-        self.g.end()
+        if self.obj is not None:
+            self.obj._end()  # the instrument scripts' end (custom per DAE mode where defined)
+        else:
+            self.g.end()
         self._notify_run(None)
 
     # -------------------------------------------------------------- hooks

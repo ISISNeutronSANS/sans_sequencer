@@ -20,8 +20,9 @@ from ..drivers.genie_common import genie_instrument_name
 from ..instruments.base import InstrumentProfile, available_instruments, default_setup, load_profile
 from ..models import SetupConfig
 
+# DAE set-up is done by the instrument scripts (do_sans / do_trans with the DAE
+# modes of the sequence's Instrument setup step), so it has no section here.
 _SECTIONS = (
-    ("dae_settings", "DAE"),
     ("detector_distances", "Detector"),
     ("rack_init_options", "Sample rack"),
     ("rack_temperature_blocks", "Rack temperature control (genie_python setpoint block per rack)"),
@@ -135,7 +136,7 @@ class SetupPanel(QWidget):
         profile = load_profile(name)
         # switching instrument resets every setup field to that instrument's defaults
         defaults = default_setup(name)
-        for attr in ("dae_settings", "detector_distances", "rack_init_options", "rack_temperature_blocks",
+        for attr in ("detector_distances", "rack_init_options", "rack_temperature_blocks",
                      "rack_position_formats", "run_mode_blocks"):
             setattr(self._config, attr, getattr(defaults, attr))
         self._rebuild_sections(profile)

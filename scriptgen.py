@@ -1,19 +1,25 @@
-"""Turn a Sequence into either (a) a flat list of driver calls, or (b) human-readable script text.
+"""Turn a Sequence into either (a) driver calls, or (b) a genie_python script.
 
-Script-text generation and live execution both turn leaf blocks into calls via
-block_to_calls, so the two paths can't silently diverge on what a given block
-means. Only the rendering target differs.
+Live execution and script generation both turn leaf blocks into calls via
+block_to_calls, and both describe a measurement with measure_call(), so the
+two can't silently diverge. Generated scripts follow the ISIS instrument
+script style (cf. example_data/Labradoodle.py): `from instrument.<name> import *`
+and one do_sans() / do_trans() call per run.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, Iterator, List, Tuple
+from datetime import datetime
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-from .blocktree import Step, is_done_sample_block, iter_steps
+from .blocktree import Step, iter_steps
+from .instruments.base import default_setup_block, load_profile
 from .models import (
     Block,
     Duration,
     DurationUnit,
+    InstrumentSetupBlock,
+    LoopBlock,
     RunType,
     Sample,
     SampleBlock,
@@ -24,14 +30,9 @@ from .models import (
     temperature_block_for,
 )
 
-# Placeholder mapping from duration unit to the genie_python wait call it implies.
-# Exact call names are instrument/API-specific and are confirmed per the pluggable
-# driver design (drivers/genie.py, built in M8) — this is illustrative only.
-_WAIT_CALL_BY_UNIT = {
-    DurationUnit.SECONDS: "waitfor_time(seconds={value})",
-    DurationUnit.MINUTES: "waitfor_time(minutes={value})",
-    DurationUnit.UAMPS: "waitfor_uamps({value})",
-}
+# do_sans / do_trans timing keyword for each duration unit
+TIME_KEYWORD = {DurationUnit.SECONDS: "seconds", DurationUnit.MINUTES: "minutes", DurationUnit.UAMPS: "uamps"}
+SCRIPTS_PATH_ON_INSTRUMENT = r"c:\instrument\scripts"
 
 
 @dataclass(frozen=True)
@@ -44,17 +45,20 @@ def setup_calls(setup: SetupConfig) -> List[DriverCallSpec]:
     return [DriverCallSpec(method="do_setup", args=(setup,))]
 
 
+_RUN_METHOD = {RunType.SANS: "run_sans", RunType.TRANS: "run_trans", RunType.SANS_TRANS: "run_sans_trans"}
+RUN_TYPE_OF_METHOD = {method: run_type for run_type, method in _RUN_METHOD.items()}
+
+
 def block_to_calls(block: Block, samples: Dict[str, Sample]) -> List[DriverCallSpec]:
     """Driver calls for one leaf block. A step marked done produces no calls."""
     if isinstance(block, SampleBlock):
         if block.done:
             return []
         sample = samples[block.sample_id]
-        run_method = _RUN_METHOD[sample.run_type]
-        return [
-            DriverCallSpec(method="set_sample", args=(sample.rack, sample.rack_position)),
-            DriverCallSpec(method=run_method, args=(sample.duration, run_title(sample))),
-        ]
+        return [DriverCallSpec(
+            method=_RUN_METHOD[sample.run_type],
+            args=(sample.rack, sample.rack_position, sample.duration, run_title(sample), sample.thickness),
+        )]
     if isinstance(block, SampleEnvironmentBlock):
         calls = [
             DriverCallSpec(method="set_temperature", args=(rack, value))
@@ -65,16 +69,64 @@ def block_to_calls(block: Block, samples: Dict[str, Sample]) -> List[DriverCallS
         return calls
     if isinstance(block, WaitBlock):
         return [DriverCallSpec(method="wait_for", args=(block.duration,))]
+    if isinstance(block, InstrumentSetupBlock):
+        return [DriverCallSpec(method="instrument_setup", args=(block.settings(),))]
     raise TypeError(f"not a leaf block: {type(block)!r}")
 
 
-_RUN_METHOD = {RunType.SANS: "run_sans", RunType.TRANS: "run_trans", RunType.SANS_TRANS: "run_sans_trans"}
-_RUN_MODE = {method: run_type.value for run_type, method in _RUN_METHOD.items()}
-
-
 def run_title(sample: Sample) -> str:
-    """Base DAE run title; the live driver appends the rack temperature."""
-    return f"{sample.name} {sample.run_type.value}"
+    """Base run title. The instrument scripts append _SANS / _TRANS; the
+    rack temperature in effect is added before that (see full_title)."""
+    return sample.name
+
+
+def full_title(title: str, temperature: Optional[float]) -> str:
+    return f"{title} {temperature:g}C" if temperature is not None else title
+
+
+def _number(value: float) -> Any:
+    return int(value) if float(value).is_integer() else value
+
+
+def measure_call(
+    run_type: RunType,
+    title: str,
+    pos: str,
+    duration: Optional[Duration],
+    thickness: Optional[float],
+    settings: Dict[str, Any],
+    mode_blocks: Optional[Dict[str, Any]] = None,
+) -> Tuple[str, Dict[str, Any]]:
+    """(function, keyword arguments) of the do_sans / do_trans call for a run.
+
+    duration None = no timing keyword: do_sans/do_trans then set the
+    instrument up (monitors, DAE tables, aperture, title, sample position,
+    thickness) without counting -- how the live driver uses them.
+    Blocks in `mode_blocks` become keyword arguments, which the instrument
+    scripts move before the run (e.g. a monitor block).
+    """
+    function = "do_trans" if run_type == RunType.TRANS else "do_sans"
+    kwargs: Dict[str, Any] = {"title": title, "pos": pos}
+    if duration is not None:
+        kwargs[TIME_KEYWORD[duration.unit]] = _number(duration.value)
+    kwargs["thickness"] = _number(thickness if thickness is not None else settings.get("thickness", 1.0))
+    if run_type == RunType.TRANS:
+        dae = settings.get("trans_dae")
+    elif run_type == RunType.SANS_TRANS:
+        dae = settings.get("sans_trans_dae") or settings.get("sans_dae")
+    else:
+        dae = settings.get("sans_dae")
+    if dae:
+        kwargs["dae"] = dae
+    if settings.get("aperture"):
+        kwargs["aperture"] = settings["aperture"]
+    for block, value in (mode_blocks or {}).items():
+        kwargs[str(block)] = value
+    return function, kwargs
+
+
+def format_call(function: str, kwargs: Dict[str, Any]) -> str:
+    return f"{function}({', '.join(f'{k}={v!r}' for k, v in kwargs.items())})"
 
 
 def step_to_calls(step: Step, samples: Dict[str, Sample]) -> List[DriverCallSpec]:
@@ -84,8 +136,7 @@ def step_to_calls(step: Step, samples: Dict[str, Sample]) -> List[DriverCallSpec
 def iter_all_calls(sequence) -> Iterator[Tuple[DriverCallSpec, "Step | None"]]:
     """All calls for a Sequence in execution order: setup first, then each step's calls.
 
-    Yields (call, step) pairs; `step` is None for the setup call so callers can
-    tell setup apart from sequence-driven calls without inspecting `method`.
+    Yields (call, step) pairs; `step` is None for the setup call.
     """
     for call in setup_calls(sequence.setup):
         yield call, None
@@ -94,88 +145,107 @@ def iter_all_calls(sequence) -> Iterator[Tuple[DriverCallSpec, "Step | None"]]:
             yield call, step
 
 
-def render_script(sequence) -> str:
-    lines = [
-        "# Generated by sans_sequencer -- review before running.",
-        f"# Instrument: {sequence.setup.instrument_name or '<unset>'}",
-        "",
-        "# --- instrument setup ---",
-    ]
-    lines.append(_render_setup_call(sequence.setup))
-
-    lines.append("")
-    lines.append("# --- sequence ---")
-
-    last_loop_path: Tuple = ()
-    for step in iter_steps(sequence.blocks):
-        lines.extend(_render_loop_markers(last_loop_path, step.loop_path))
-        last_loop_path = step.loop_path
-        indent = "    " * len(step.loop_path)
-        lines.append(indent + _describe(step.block, sequence.samples))
-        for call in step_to_calls(step, sequence.samples):
-            lines.append(indent + _render_call(call, sequence.setup))
-
-    return "\n".join(lines) + "\n"
+# ------------------------------------------------------------------ script text
 
 
-def _describe(block: Block, samples: Dict[str, Sample]) -> str:
-    if isinstance(block, SampleBlock):
-        sample = samples[block.sample_id]
-        where = f"rack {sample.rack} position {sample.rack_position}"
-        if is_done_sample_block(block):
-            return f"# sample {sample.name!r} ({sample.run_type.value}, {where}) -- SKIPPED: marked done"
-        return f"# sample {sample.name!r} ({sample.run_type.value}, {where})"
-    if isinstance(block, SampleEnvironmentBlock):
-        eq = f", equilibrate {_fmt_duration(block.equilibration)}" if block.equilibration else ""
-        racks = ", ".join(f"rack {rack} = {value:g} C" for rack, value in block.setpoints.items())
-        return f"# sample environment: {racks}{eq}"
-    if isinstance(block, WaitBlock):
-        return f"# wait {_fmt_duration(block.duration)}"
-    raise TypeError(f"not a leaf block: {type(block)!r}")
+def _python_name(text: str) -> str:
+    name = "".join(c if c.isalnum() else "_" for c in text).strip("_") or "sans_sequence"
+    return name if not name[0].isdigit() else f"seq_{name}"
 
 
-def _fmt_duration(duration: Duration) -> str:
-    return f"{duration.value:g} {duration.unit.value}"
+def _cset(block: str, value: Any) -> str:
+    if block.isidentifier():
+        return f"g.cset({block}={_number(value)!r})"
+    return f"g.cset({block!r}, {_number(value)!r})"
 
 
-def _render_setup_call(setup: SetupConfig) -> str:
-    return f"setup_instrument({setup.instrument_name!r})  # dae/detector/rack options omitted for brevity"
+def _waitfor(duration: Duration) -> str:
+    return f"g.waitfor_time({TIME_KEYWORD[duration.unit]}={_number(duration.value)!r})"
 
 
-def _render_loop_markers(previous: Tuple, current: Tuple) -> List[str]:
-    """Emit '# loop iteration i/n' comments whenever loop nesting changes."""
-    lines: List[str] = []
-    common = 0
-    while (
-        common < len(previous)
-        and common < len(current)
-        and previous[common] == current[common]
-    ):
-        common += 1
-    for depth in range(common, len(current)):
-        loop_block, iteration = current[depth]
-        indent = "    " * depth
-        lines.append(f"{indent}# loop iteration {iteration + 1}/{loop_block.repeat_count}")
-    return lines
+class _Renderer:
+    def __init__(self, sequence) -> None:
+        self.sequence = sequence
+        self.setup: SetupConfig = sequence.setup
+        self.settings = default_setup_block(self.setup.instrument_name).settings()
+        self.temperatures: Dict[str, float] = {}
+        self.lines: List[str] = []
 
+    def emit(self, depth: int, text: str) -> None:
+        self.lines.append("    " * depth + text)
 
-def _render_call(call: DriverCallSpec, setup: SetupConfig) -> str:
-    if call.method == "set_sample":
-        rack, position = call.args
-        changer = setup.rack_init_options.get("sample_changer_block") or "SamplePos"
-        return f"cset({changer!r}, {position_name(setup, rack, position)!r}); waitfor_move()  # rack {rack} position {position}"
-    if call.method == "set_temperature":
-        rack, value = call.args
-        return f"cset({temperature_block_for(setup, rack)!r}, {value!r})  # rack {rack}"
-    if call.method == "wait_for":
-        (duration,) = call.args
-        return _WAIT_CALL_BY_UNIT[duration.unit].format(value=duration.value)
-    if call.method in _RUN_MODE:
-        duration, title = call.args
-        mode = _RUN_MODE[call.method]
-        mode_sets = "".join(
-            f"cset({block!r}, {value!r}); " for block, value in (setup.run_mode_blocks.get(mode) or {}).items()
+    def blocks(self, blocks: List[Block], depth: int) -> None:
+        for block in blocks:
+            if isinstance(block, LoopBlock):
+                self.emit(depth, f"for i in range({block.repeat_count}):")
+                if block.children:
+                    self.blocks(block.children, depth + 1)
+                else:
+                    self.emit(depth + 1, "pass")
+            elif isinstance(block, InstrumentSetupBlock):
+                self.instrument_setup(block, depth)
+            elif isinstance(block, SampleEnvironmentBlock):
+                eq = f", equilibrate {block.equilibration.value:g} {block.equilibration.unit.value}" \
+                    if block.equilibration else ""
+                racks = ", ".join(f"rack {rack} {value:g} C" for rack, value in block.setpoints.items())
+                self.lines.append("")
+                self.emit(depth, f"# temperature: {racks}{eq}")
+                for rack, value in block.setpoints.items():
+                    self.emit(depth, _cset(temperature_block_for(self.setup, rack), value))
+                    self.temperatures[rack] = value
+                if block.equilibration is not None:
+                    self.emit(depth, _waitfor(block.equilibration))
+            elif isinstance(block, WaitBlock):
+                self.emit(depth, _waitfor(block.duration))
+            elif isinstance(block, SampleBlock):
+                self.sample(block, depth)
+            else:
+                raise TypeError(f"unknown block type: {type(block)!r}")
+
+    def instrument_setup(self, block: InstrumentSetupBlock, depth: int) -> None:
+        self.settings = block.settings()
+        self.emit(depth, "# instrument setup: "
+                  f"SANS dae={block.sans_dae!r}, TRANS dae={block.trans_dae!r}"
+                  + (f", aperture={block.aperture!r}" if block.aperture else ""))
+        if block.is_disc:
+            self.emit(depth, f"# disc, diameter {block.width:g} mm: width and height are the diameter")
+        self.emit(depth, f"g.change_sample_par('Geometry', {block.geometry!r})")
+        self.emit(depth, f"g.change_sample_par('Width', '{block.width:g}')")
+        self.emit(depth, f"g.change_sample_par('Height', '{self.settings['height']:g}')")
+        for command in block.commands:
+            self.emit(depth, command.strip())
+
+    def sample(self, block: SampleBlock, depth: int) -> None:
+        sample = self.sequence.samples[block.sample_id]
+        title = full_title(run_title(sample), self.temperatures.get(sample.rack))
+        function, kwargs = measure_call(
+            sample.run_type, title, position_name(self.setup, sample.rack, sample.rack_position),
+            sample.duration, sample.thickness, self.settings,
+            self.setup.run_mode_blocks.get(sample.run_type.value),
         )
-        wait_line = _WAIT_CALL_BY_UNIT[duration.unit].format(value=duration.value)
-        return f"{mode_sets}change_title({title!r}); begin(); {wait_line}; end()"
-    raise ValueError(f"unhandled call method: {call.method!r}")
+        text = format_call(function, kwargs)
+        self.emit(depth, f"# done, not measured: {text}" if block.done else text)
+
+
+def render_script(sequence, name: str = "") -> str:
+    """The sequence as a genie_python script using the ISIS instrument scripts."""
+    profile = load_profile(sequence.setup.instrument_name)
+    package = profile.scripts_package if profile else "instrument.<name>"
+    function = _python_name(name or "sans_sequence")
+    renderer = _Renderer(sequence)
+    renderer.blocks(sequence.blocks, 1)
+    if not sequence.blocks:
+        renderer.emit(1, "pass")
+    header = [
+        f"# Script created by sans_sequencer at {datetime.now():%d/%m/%Y %H:%M:%S}",
+        f"# Instrument: {sequence.setup.instrument_name or '<unset>'} -- review before running.",
+        "",
+        "import sys",
+        "from genie_python import genie as g, BLOCK_NAMES as b",
+        f'sys.path.append(r"{SCRIPTS_PATH_ON_INSTRUMENT}")',
+        f"from {package} import *  # pylint: disable=wildcard-import, unused-wildcard-import",
+        "",
+        "",
+        f"def {function}():",
+    ]
+    return "\n".join(header + renderer.lines) + "\n"

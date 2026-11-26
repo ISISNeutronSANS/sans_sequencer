@@ -25,7 +25,9 @@ from .. import recovery
 from ..models import Sequence
 from ..recovery import StartPoint
 from ..worker.runner import SETUP_BLOCK_ID
+from ..drivers import instrument_scripts
 from ..drivers.genie_common import genie_available, genie_instrument_name
+from ..instruments.base import load_profile
 from .formatting import count_runs, describe_estimate
 
 # label -> MockDriver sleep_scale (fraction of real counting time actually waited)
@@ -67,6 +69,7 @@ class ExecutionPanel(QWidget):
         validate: Callable[[str], Optional[str]],  # mode ("mock" | "genie") -> problem or None
         parent=None,
         document_path: Callable[[], Optional[str]] = lambda: None,
+        scripts_path: Callable[[], Optional[str]] = lambda: None,  # InstrumentScripts folder
     ) -> None:
         super().__init__(parent)
         self._engine = engine
@@ -80,6 +83,7 @@ class ExecutionPanel(QWidget):
         self._in_loop = False
         self._counts: Dict[str, int] = {}
         self._document_path = document_path
+        self._scripts_path = scripts_path
         self.last_run_id: Optional[str] = None
         self.current_run_id: Optional[str] = None
         # A worker that dies mid-run (crash) never sends RunFinished: watch for it.
@@ -217,6 +221,7 @@ class ExecutionPanel(QWidget):
             options["sleep_scale"] = DRY_RUN_PACES[self.pace.currentIndex()][1]
         else:
             options["instrument"] = sequence.setup.instrument_name
+            options["scripts_path"] = self._scripts_path() or ""
             if confirm and not self._confirm_live(sequence, start, adopt_run):
                 return False
 
@@ -295,7 +300,8 @@ class ExecutionPanel(QWidget):
             f"{describe_estimate(sequence)}{where}"
         )
         box.setInformativeText(
-            "The DAE must be in SETUP. Each run is started with begin() and ended with end(); pausing the "
+            "The DAE must be in SETUP. Each run is set up by the instrument scripts' do_sans() / do_trans() "
+            "(DAE mode, monitors, aperture, sample position, thickness) and then counted; pausing the "
             "sequence pauses the DAE run, and Skip/Abort end the run early (data is saved).\n\n"
             "Make sure the sample environment and sample changer are ready. Start the live run now?"
         )
@@ -471,6 +477,10 @@ class ExecutionPanel(QWidget):
         name = genie_instrument_name(instrument)
         if not name:
             return False, f"No live genie_python connection is configured for {instrument or 'this instrument'}"
+        profile = load_profile(instrument)
+        problem = instrument_scripts.check(self._scripts_path(), profile.scripts_module if profile else "")
+        if problem:
+            return False, f"Live runs use the ISIS instrument scripts, but {problem}"
         return True, f"Run on {name} via genie_python (asks for confirmation)"
 
     def refresh_live_availability(self) -> None:

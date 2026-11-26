@@ -29,7 +29,6 @@ class InstrumentProfile:
     beamstop_transmission_monitor: bool = False
     temperature_range: Optional[Tuple[float, float]] = None
     # Default key/value fields rendered by SetupPanel; the keys define the form.
-    dae_settings: Dict[str, Any] = field(default_factory=dict)
     detector_distances: Dict[str, Any] = field(default_factory=dict)
     rack_init_options: Dict[str, Any] = field(default_factory=dict)
     # rack name -> genie_python temperature block for that rack
@@ -38,6 +37,20 @@ class InstrumentProfile:
     rack_position_formats: Dict[str, Any] = field(default_factory=dict)
     # {"SANS": {block: value}, "TRANS": {block: value}} applied before each run
     run_mode_blocks: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    # InstrumentScripts: package / module, default DAE modes, aperture names
+    instrument_scripts: Dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def scripts_package(self) -> str:
+        return str(self.instrument_scripts.get("package") or f"instrument.{self.name.lower()}")
+
+    @property
+    def scripts_module(self) -> str:
+        return str(self.instrument_scripts.get("module") or f"{self.scripts_package}.sans")
+
+    @property
+    def apertures(self) -> List[str]:
+        return [str(a) for a in (self.instrument_scripts.get("apertures") or [])]
 
 
 def _from_dict(data: Dict[str, Any]) -> InstrumentProfile:
@@ -48,7 +61,6 @@ def _from_dict(data: Dict[str, Any]) -> InstrumentProfile:
         genie_instrument=str(data.get("genie_instrument") or ""),
         beamstop_transmission_monitor=bool(data.get("beamstop_transmission_monitor", False)),
         temperature_range=(float(temp[0]), float(temp[1])) if temp else None,
-        dae_settings=dict(data.get("dae_settings") or {}),
         detector_distances=dict(data.get("detector_distances") or {}),
         rack_init_options=dict(data.get("rack_init_options") or {}),
         rack_temperature_blocks={
@@ -56,6 +68,7 @@ def _from_dict(data: Dict[str, Any]) -> InstrumentProfile:
         },
         rack_position_formats={normalize_rack(k): v for k, v in (data.get("rack_position_formats") or {}).items()},
         run_mode_blocks={str(k): dict(v or {}) for k, v in (data.get("run_mode_blocks") or {}).items()},
+        instrument_scripts=dict(data.get("instrument_scripts") or {}),
     )
 
 
@@ -86,10 +99,22 @@ def default_setup(name: str):
         return SetupConfig(instrument_name=name)
     return SetupConfig(
         instrument_name=profile.name,
-        dae_settings=dict(profile.dae_settings),
         detector_distances=dict(profile.detector_distances),
         rack_init_options=dict(profile.rack_init_options),
         rack_temperature_blocks=dict(profile.rack_temperature_blocks),
         rack_position_formats=dict(profile.rack_position_formats),
         run_mode_blocks={k: dict(v) for k, v in profile.run_mode_blocks.items()},
+    )
+
+
+def default_setup_block(name: str):
+    """A new sequence's Instrument setup step, with the instrument's defaults."""
+    from ..models import InstrumentSetupBlock
+
+    profile = load_profile(name)
+    scripts = profile.instrument_scripts if profile else {}
+    return InstrumentSetupBlock(
+        sans_dae=str(scripts.get("sans_dae") or "event"),
+        trans_dae=str(scripts.get("trans_dae") or "transmission"),
+        sans_trans_dae=str(scripts.get("sans_trans_dae") or ""),
     )

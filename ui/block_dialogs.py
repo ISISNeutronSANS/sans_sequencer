@@ -1,7 +1,8 @@
-"""Small dialogs to create / edit SampleEnvironmentBlock and WaitBlock values."""
+"""Small dialogs to create / edit Temperature, Wait and Instrument setup steps."""
 from __future__ import annotations
 
-from typing import Dict, Optional, Sequence, Tuple
+import ast
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -13,11 +14,12 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QPlainTextEdit,
     QVBoxLayout,
     QWidget,
 )
 
-from ..models import DEFAULT_RACKS, Duration, DurationUnit
+from ..models import DEFAULT_RACKS, SAMPLE_GEOMETRIES, Duration, DurationUnit, InstrumentSetupBlock
 
 # Waits are wall-clock only: a uamp-hour "wait" would depend on beam current.
 _WAIT_UNITS = [(DurationUnit.MINUTES, "min"), (DurationUnit.SECONDS, "s")]
@@ -143,3 +145,151 @@ class WaitDialog(QDialog):
 
     def duration(self) -> Duration:
         return self.duration_editor.duration()
+
+
+def _combo(choices: List[str], current: str, editable: bool = True, blank: str = "") -> QComboBox:
+    combo = QComboBox()
+    combo.setEditable(editable)
+    if blank:
+        combo.addItem(blank, "")
+    for choice in choices:
+        combo.addItem(choice, choice)
+    pos = combo.findData(current)
+    if pos < 0 and current:  # a value not in the list (e.g. a mode of another instrument)
+        combo.addItem(current, current)
+        pos = combo.count() - 1
+    combo.setCurrentIndex(max(pos, 0))
+    return combo
+
+
+def _combo_value(combo: QComboBox) -> str:
+    text = combo.currentText().strip()
+    pos = combo.findText(text)
+    return (combo.itemData(pos) or "") if pos >= 0 else text
+
+
+class InstrumentSetupDialog(QDialog):
+    """Edit an Instrument setup step: the settings the instrument scripts'
+    do_sans / do_trans use for the runs that follow."""
+
+    def __init__(
+        self,
+        parent=None,
+        block: Optional[InstrumentSetupBlock] = None,
+        instrument: str = "",
+        dae_modes: Sequence[str] = (),
+        apertures: Sequence[str] = (),
+        beamstop_transmission_monitor: bool = False,
+        title: str = "Instrument setup",
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle(title)
+        block = block or InstrumentSetupBlock()
+        modes = list(dae_modes) or ["event", "histogram", "transmission"]
+
+        self.sans_dae = _combo(modes, block.sans_dae)
+        self.trans_dae = _combo(modes, block.trans_dae)
+        self.sans_trans_dae = _combo(modes, block.sans_trans_dae, blank="same as SANS")
+        self.aperture = _combo(list(apertures), block.aperture, editable=False, blank="unchanged")
+        self.aperture.setEnabled(bool(apertures) or bool(block.aperture))
+        self.geometry = _combo(list(SAMPLE_GEOMETRIES), block.geometry)
+
+        def spin(value: float, lo: float, hi: float, suffix: str = " mm") -> QDoubleSpinBox:
+            box = QDoubleSpinBox()
+            box.setDecimals(2)
+            box.setRange(lo, hi)
+            box.setSuffix(suffix)
+            box.setValue(value)
+            return box
+
+        self.width = spin(block.width, 0.0, 100.0)
+        self.height = spin(block.height, 0.0, 100.0)
+        # a disc is given by its diameter, written as both width and height
+        self.diameter = spin(block.width, 0.0, 100.0)
+        self.thickness = spin(block.thickness, 0.01, 100.0)
+        self.commands = QPlainTextEdit("\n".join(block.commands))
+        self.commands.setPlaceholderText("e.g.  set_lrange('0.9-13.25')")
+        self.commands.setMaximumHeight(90)
+
+        form = QFormLayout()
+        form.addRow("SANS DAE mode", self.sans_dae)
+        form.addRow("TRANS DAE mode", self.trans_dae)
+        if beamstop_transmission_monitor:
+            form.addRow("SANS/TRANS DAE mode", self.sans_trans_dae)
+        form.addRow("Aperture", self.aperture)
+        form.addRow("Sample geometry", self.geometry)
+        form.addRow("Sample width", self.width)
+        form.addRow("Sample height", self.height)
+        form.addRow("Sample diameter", self.diameter)
+        self._form = form
+        self.geometry.currentTextChanged.connect(self._update_geometry)
+        form.addRow("Default thickness", self.thickness)
+        form.addRow("Extra commands", self.commands)
+
+        source = f"{instrument.lower() or '<instrument>'}/sans.py"
+        note = QLabel(
+            f"Runs are set up by the ISIS instrument scripts (instrument/{source}): do_sans / do_trans "
+            "select the DAE tables for the DAE mode (setup_dae_&lt;mode&gt;), move the transmission monitor "
+            "in or out and set the aperture, title, sample position and thickness. These settings apply to "
+            "every run after this step, until the next Instrument setup step.<br>"
+            "Geometry, width and height are written to the journal (change_sample_par); for a disc the "
+            "diameter is written as both width and height. The default "
+            "thickness is used for samples without one in the pool. Extra commands (one per line) are "
+            "instrument-script calls run once, in order, when this step is reached."
+        )
+        note.setWordWrap(True)
+        note.setStyleSheet("color: palette(mid);")
+        self.error = QLabel()
+        self.error.setStyleSheet("color: #c62828;")
+        self.error.setWordWrap(True)
+        self._buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self._buttons.accepted.connect(self._accept)
+        self._buttons.rejected.connect(self.reject)
+        layout = QVBoxLayout(self)
+        layout.addLayout(form)
+        layout.addWidget(note)
+        layout.addWidget(self.error)
+        layout.addWidget(self._buttons)
+        self.setMinimumWidth(560)
+        self._update_geometry()
+
+    def is_disc(self) -> bool:
+        return _combo_value(self.geometry).strip().lower() == "disc"
+
+    def _update_geometry(self, *_args) -> None:
+        disc = self.is_disc()
+        if disc and not self._form.isRowVisible(self.diameter):
+            self.diameter.setValue(self.width.value())  # switching to Disc: start from the width
+        self._form.setRowVisible(self.width, not disc)
+        self._form.setRowVisible(self.height, not disc)
+        self._form.setRowVisible(self.diameter, disc)
+
+    def _commands(self) -> List[str]:
+        return [line.rstrip() for line in self.commands.toPlainText().splitlines() if line.strip()]
+
+    def _accept(self) -> None:
+        for i, line in enumerate(self._commands(), start=1):
+            try:
+                ast.parse(line.strip())
+            except SyntaxError as exc:
+                self.error.setText(f"Extra command line {i} is not valid Python: {exc.msg}")
+                return
+        if not _combo_value(self.sans_dae) or not _combo_value(self.trans_dae):
+            self.error.setText("Choose a SANS and a TRANS DAE mode.")
+            return
+        self.accept()
+
+    def values(self) -> Dict[str, object]:
+        """Keyword arguments for InstrumentSetupBlock / its attributes."""
+        return {
+            "sans_dae": _combo_value(self.sans_dae),
+            "trans_dae": _combo_value(self.trans_dae),
+            "sans_trans_dae": _combo_value(self.sans_trans_dae),
+            "aperture": _combo_value(self.aperture),
+            "geometry": _combo_value(self.geometry),
+            # a disc's diameter is its width and its height in the journal
+            "width": self.diameter.value() if self.is_disc() else self.width.value(),
+            "height": self.diameter.value() if self.is_disc() else self.height.value(),
+            "thickness": self.thickness.value(),
+            "commands": self._commands(),
+        }

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
+import re
 from typing import Callable, List, Optional
 
 from PySide6.QtCore import QAbstractTableModel, QMimeData, QModelIndex, Qt, Signal
@@ -11,9 +12,19 @@ from ..models import Duration, DurationUnit, RunType, Sample, Sequence, normaliz
 from .formatting import UNIT_LABELS, format_number
 from .sequence_model import SAMPLE_MIME, encode_ids
 
-COL_NAME, COL_RACK, COL_POSITION, COL_VALUE, COL_UNIT, COL_TYPE, COL_USED = range(7)
-HEADERS = ["Name", "Rack", "Position", "Duration", "Unit", "Type", "Used"]
+COL_NAME, COL_RACK, COL_POSITION, COL_VALUE, COL_UNIT, COL_TYPE, COL_THICK, COL_USED = range(8)
+HEADERS = ["Name", "Rack", "Position", "Duration", "Unit", "Type", "Thick (mm)", "Used"]
 _LABEL_TO_UNIT = {label: unit for unit, label in UNIT_LABELS.items()}
+
+# Role giving a value to sort by (numbers as numbers, run types in measurement order).
+SORT_ROLE = Qt.UserRole + 1
+_TYPE_ORDER = {RunType.TRANS: 0, RunType.SANS: 1, RunType.SANS_TRANS: 2}
+_UNIT_ORDER = {DurationUnit.SECONDS: 0, DurationUnit.MINUTES: 1, DurationUnit.UAMPS: 2}
+
+
+def _natural(text: str):
+    """'10B' after '9B': digit runs compare as numbers."""
+    return [(0, int(part), "") if part.isdigit() else (1, 0, part.lower()) for part in re.findall(r"\d+|\D+", text)]
 
 
 class SamplesTableModel(QAbstractTableModel):
@@ -59,7 +70,14 @@ class SamplesTableModel(QAbstractTableModel):
         return None
 
     def sample_ids_for_rows(self, rows: List[int]) -> List[str]:
-        return [self._ids[r] for r in sorted(set(rows)) if 0 <= r < len(self._ids)]
+        """Sample ids for model rows, in the order given (duplicates dropped)."""
+        seen = set()
+        ids = []
+        for r in rows:
+            if 0 <= r < len(self._ids) and r not in seen:
+                seen.add(r)
+                ids.append(self._ids[r])
+        return ids
 
     def row_for_sample(self, sample_id: str) -> int:
         try:
@@ -120,6 +138,8 @@ class SamplesTableModel(QAbstractTableModel):
         if sample is None:
             return None
         col = index.column()
+        if role == SORT_ROLE:
+            return self._sort_key(sample, col, index.row())
         if role in (Qt.DisplayRole, Qt.EditRole):
             if col == COL_NAME:
                 return sample.name
@@ -133,10 +153,12 @@ class SamplesTableModel(QAbstractTableModel):
                 return UNIT_LABELS[sample.duration.unit]
             if col == COL_TYPE:
                 return sample.run_type.value
+            if col == COL_THICK:
+                return "" if sample.thickness is None else format_number(sample.thickness)
             if col == COL_USED:
                 count = self._usage.get(sample.id, 0)
                 return f"\u00d7{count}" if count else ""
-        if role == Qt.TextAlignmentRole and col in (COL_RACK, COL_POSITION, COL_VALUE, COL_USED):
+        if role == Qt.TextAlignmentRole and col in (COL_RACK, COL_POSITION, COL_VALUE, COL_THICK, COL_USED):
             return int(Qt.AlignRight | Qt.AlignVCenter)
         if role == Qt.FontRole and col == COL_USED and self._usage.get(sample.id, 0) > 1:
             font = QFont()
@@ -145,6 +167,9 @@ class SamplesTableModel(QAbstractTableModel):
         if role == Qt.ForegroundRole and col == COL_USED and self._usage.get(sample.id, 0) > 1:
             return QBrush(QColor("#b26a00"))
         if role == Qt.ToolTipRole:
+            if col == COL_THICK:
+                return ("Sample thickness in mm, recorded in the run journal (do_sans/do_trans thickness).\n"
+                        "Blank: the default thickness of the Instrument setup step.")
             if col == COL_RACK:
                 return (
                     "Sample rack holding this sample. Each rack has its own temperature control:\n"
@@ -155,6 +180,25 @@ class SamplesTableModel(QAbstractTableModel):
             row_note = f"\nImported from spreadsheet row {sample.source_row + 2}" if sample.source_row is not None else ""
             return f"Rack {sample.rack}, position {sample.rack_position}\n{usage}{row_note}\nDrag into the sequence to add a run."
         return None
+
+    def _sort_key(self, sample: Sample, col: int, row: int):
+        if col == COL_NAME:
+            return (sample.name.lower(), row)
+        if col == COL_RACK:
+            return (sample.rack, _natural(sample.rack_position))
+        if col == COL_POSITION:
+            return (_natural(sample.rack_position), sample.rack)
+        if col == COL_VALUE:
+            return (_UNIT_ORDER[sample.duration.unit], sample.duration.value)
+        if col == COL_UNIT:
+            return (_UNIT_ORDER[sample.duration.unit], row)
+        if col == COL_TYPE:
+            return (_TYPE_ORDER[sample.run_type], row)
+        if col == COL_THICK:
+            return (sample.thickness is None, sample.thickness or 0.0)
+        if col == COL_USED:
+            return (self._usage.get(sample.id, 0), row)
+        return (row,)
 
     def setData(self, index: QModelIndex, value, role=Qt.EditRole) -> bool:
         sample = self.sample_at(index.row()) if index.isValid() else None
@@ -184,6 +228,11 @@ class SamplesTableModel(QAbstractTableModel):
                 sample.duration = Duration(sample.duration.value, unit)
             elif col == COL_TYPE:
                 sample.run_type = RunType(text.upper())
+            elif col == COL_THICK:
+                value = float(text) if text else None
+                if value is not None and value <= 0:
+                    return False
+                sample.thickness = value
             else:
                 return False
         except ValueError:

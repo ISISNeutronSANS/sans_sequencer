@@ -52,7 +52,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .. import recovery
 from ..drivers.factory import get_driver
-from ..models import Block, LoopBlock, SampleBlock, SampleEnvironmentBlock, Sequence, WaitBlock
+from ..models import Block, InstrumentSetupBlock, LoopBlock, SampleBlock, SampleEnvironmentBlock, Sequence, WaitBlock
 from ..recovery import StartPoint
 from ..scriptgen import block_to_calls, setup_calls
 from ..sequence_io import sequence_to_dict
@@ -377,6 +377,8 @@ def _block_kind(block: Block) -> str:
         return "environment"
     if isinstance(block, WaitBlock):
         return "wait"
+    if isinstance(block, InstrumentSetupBlock):
+        return "instrument"
     return "run"
 
 
@@ -429,6 +431,10 @@ class _Executor:
         if state.skip_step:
             self.events.put(LogMessage("Skip Step ignored during instrument setup", level="warning"))
             state.skip_step = False
+        # Starting part-way skips the Instrument setup step(s) before the start
+        # point: apply the one in effect there (while a counting run is taken
+        # over after a crash, only record its settings -- the instrument is set).
+        self._apply_setup_before(self.start, apply=self.adopt is None)
         self._set_temperatures(self.apply_setpoints, SETUP_BLOCK_ID, "setup")
         self.events.put(BlockFinished(SETUP_BLOCK_ID, "completed", "setup"))
 
@@ -446,7 +452,19 @@ class _Executor:
                 start = jump.start
                 self.adopt = None
                 self.events.put(LogMessage("Continuing from the chosen step"))
+                self._apply_setup_before(start, apply=True)
                 self._set_temperatures(jump.apply_setpoints, SETUP_BLOCK_ID, "setup")
+
+    def _apply_setup_before(self, start: Optional[StartPoint], apply: bool) -> None:
+        if start is None:
+            return
+        block = recovery.setup_before(self.state.sequence.blocks, start)
+        if block is None:
+            return
+        self.events.put(LogMessage("applying the Instrument setup step in effect at the start point"))
+        self.driver.instrument_setup(block.settings(), should_abort=self.should_abort, apply=apply)
+        if self.state.stopping:
+            self._stop(SETUP_BLOCK_ID, "setup")
 
     def _set_temperatures(self, setpoints: Dict[str, float], block_id: str, kind: str) -> None:
         if not setpoints:

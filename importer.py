@@ -35,6 +35,7 @@ OPTIONAL_FIELDS = (
     "trans_unit",
     "sans_duration",
     "sans_unit",
+    "thickness",
     "notes",
 )
 ALL_FIELDS = REQUIRED_FIELDS + OPTIONAL_FIELDS
@@ -227,6 +228,7 @@ def suggest_mapping(headers: SequenceType[str]) -> ColumnMapping:
             if nxt < len(headers) and headers[nxt] not in used and _is_unit(norm[nxt]):
                 result[unit_field] = headers[nxt]
                 used.add(headers[nxt])
+    pick("thickness", lambda n: n.startswith(("thick", "pathlength", "path length")))
     pick("notes", lambda n: n.startswith(("note", "comment", "description", "remark")))
     return ColumnMapping(mapping=result)
 
@@ -304,6 +306,16 @@ class RowValidator:
                     f"unknown rack {normalized['rack']!r} (racks are {', '.join(racks)})", Severity.ERROR,
                 )
 
+        thickness: Optional[float] = None
+        if normalized.get("thickness"):
+            try:
+                thickness = float(normalized["thickness"].lower().replace("mm", "").strip())
+                if thickness <= 0:
+                    raise ValueError
+            except ValueError:
+                result.add(row_index, "thickness", f"thickness {normalized['thickness']!r} is not a positive "
+                           "number of mm", Severity.ERROR)
+
         trans = self._duration(row_index, normalized, "trans", result)
         sans = self._duration(row_index, normalized, "sans", result)
         if trans is None and sans is None and not result.errors_for_row(row_index):
@@ -332,6 +344,7 @@ class RowValidator:
                 rack_position=normalized["rack_position"],
                 duration=duration,
                 run_type=run_type,
+                thickness=thickness,
                 source_row=row_index,
                 raw=dict(normalized),
             )

@@ -9,6 +9,11 @@ Schema history (older files are upgraded on load):
   v4  racks are named after the sample-changer row: "T" (top) / "B" (bottom);
       run type may also be "SANS/TRANS". Older rack names are converted on load
       ("1" -> "T", "2" -> "B").
+  v5  data collection uses the ISIS instrument scripts (do_sans / do_trans):
+      an "instrument_setup" step (DAE modes, aperture, sample geometry,
+      default thickness, extra commands) replaces the setup's DAE settings,
+      and samples may have a thickness. Older files get a default
+      Instrument setup step at the top; their DAE settings are dropped.
 """
 from __future__ import annotations
 
@@ -16,12 +21,13 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from .instruments.base import load_profile
+from .instruments.base import default_setup_block, load_profile
 from .models import (
     DEFAULT_RACKS,
     Block,
     Duration,
     DurationUnit,
+    InstrumentSetupBlock,
     LoopBlock,
     RunType,
     Sample,
@@ -34,8 +40,8 @@ from .models import (
     rack_names,
 )
 
-SCHEMA_VERSION = 4
-_READABLE_VERSIONS = (1, 2, 3, 4)
+SCHEMA_VERSION = 5
+_READABLE_VERSIONS = (1, 2, 3, 4, 5)
 FILE_FILTER = "SANS sequence (*.sansseq.json);;JSON (*.json)"
 
 
@@ -44,7 +50,6 @@ def sequence_to_dict(sequence: Sequence) -> Dict[str, Any]:
         "schema_version": SCHEMA_VERSION,
         "setup": {
             "instrument_name": sequence.setup.instrument_name,
-            "dae_settings": sequence.setup.dae_settings,
             "detector_distances": sequence.setup.detector_distances,
             "rack_init_options": sequence.setup.rack_init_options,
             "rack_temperature_blocks": sequence.setup.rack_temperature_blocks,
@@ -77,6 +82,8 @@ def sequence_from_dict(data: Dict[str, Any]) -> Sequence:
     if version == 2 and legacy_done:
         # v2 "done" applied to every step of the sample: keep that meaning
         _mark_done(sequence.blocks, legacy_done)
+    if version < 5 and not any(isinstance(b, InstrumentSetupBlock) for b in sequence.blocks):
+        sequence.blocks.insert(0, default_setup_block(setup.instrument_name))
     return sequence
 
 
@@ -94,7 +101,6 @@ def _setup_from_dict(setup_data: Dict[str, Any]) -> SetupConfig:
         modes = {k: dict(v) for k, v in profile.run_mode_blocks.items()} if profile else {}
     return SetupConfig(
         instrument_name=instrument,
-        dae_settings=dict(setup_data.get("dae_settings", {})),
         detector_distances=dict(setup_data.get("detector_distances", {})),
         rack_init_options=dict(setup_data.get("rack_init_options", {})),
         rack_temperature_blocks={normalize_rack(k): v for k, v in racks.items()},
@@ -154,6 +160,7 @@ def _sample_to_dict(sample: Sample) -> Dict[str, Any]:
         "name": sample.name,
         "rack": sample.rack,
         "rack_position": sample.rack_position,
+        "thickness": sample.thickness,
         "duration": _duration_to_dict(sample.duration),
         "run_type": sample.run_type.value,
         "source_row": sample.source_row,
@@ -167,6 +174,7 @@ def _sample_from_dict(data: Dict[str, Any]) -> Sample:
         name=data["name"],
         rack=normalize_rack(data.get("rack") or DEFAULT_RACKS[0]),
         rack_position=data["rack_position"],
+        thickness=None if data.get("thickness") is None else float(data["thickness"]),
         duration=_duration_from_dict(data["duration"]),
         run_type=RunType(data["run_type"]),
         source_row=data.get("source_row"),
@@ -193,6 +201,8 @@ def _block_to_dict(block: Block) -> Dict[str, Any]:
         }
     if isinstance(block, WaitBlock):
         return {"type": "wait", "id": block.id, "duration": _duration_to_dict(block.duration)}
+    if isinstance(block, InstrumentSetupBlock):
+        return {"type": "instrument_setup", "id": block.id, **block.settings()}
     raise TypeError(f"unknown block type: {type(block)!r}")
 
 
@@ -221,6 +231,9 @@ def _block_from_dict(data: Dict[str, Any], sequence: Sequence, racks: List[str])
         block = SampleEnvironmentBlock(setpoints, _duration_from_dict(data.get("equilibration")))
     elif kind == "wait":
         block = WaitBlock(_duration_from_dict(data["duration"]))
+    elif kind == "instrument_setup":
+        fields = {k: data[k] for k in InstrumentSetupBlock().settings() if k in data}
+        block = InstrumentSetupBlock(**fields)
     else:
         raise ValueError(f"unknown block type {kind!r}")
     if data.get("id"):

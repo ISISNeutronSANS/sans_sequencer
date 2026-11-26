@@ -58,6 +58,9 @@ class Sample:
     # Which sample rack (sample-changer row, T or B) holds it; each rack has its
     # own temperature control, so this decides which setpoint applies.
     rack: str = DEFAULT_RACKS[0]
+    # Sample thickness in mm for the run journal (do_sans(thickness=...));
+    # None = the default thickness of the Instrument setup step in effect.
+    thickness: Optional[float] = None
     source_row: Optional[int] = None
     raw: Dict[str, Any] = field(default_factory=dict)
     id: str = field(default_factory=lambda: str(uuid.uuid4()))
@@ -75,6 +78,9 @@ class BlockVisitor(ABC):
 
     @abstractmethod
     def visit_wait_block(self, block: "WaitBlock") -> Any: ...
+
+    @abstractmethod
+    def visit_instrument_setup_block(self, block: "InstrumentSetupBlock") -> Any: ...
 
 
 class Block(ABC):
@@ -135,8 +141,82 @@ class WaitBlock(Block):
         return visitor.visit_wait_block(self)
 
 
+SAMPLE_GEOMETRIES = ("Flat Plate", "Cylinder", "Disc")
+
+
+class InstrumentSetupBlock(Block):
+    """Instrument-specific setup for the runs that follow (normally the first
+    step of a sequence; another one later changes the settings from there on).
+
+    The settings feed the ISIS InstrumentScripts SANS functions
+    (instrument/<name>/sans.py): each run is set up by do_sans() / do_trans()
+    with the DAE mode, aperture and thickness given here, which select the
+    DAE tables, move the transmission monitor in or out, etc. The sample
+    geometry is written to the journal (change_sample_par), and
+    `commands` are extra instrument-script calls run once, in order, e.g.
+    "set_lrange('0.9-13.25')".
+    """
+
+    def __init__(
+        self,
+        sans_dae: str = "event",
+        trans_dae: str = "transmission",
+        sans_trans_dae: str = "",
+        aperture: str = "",
+        geometry: str = "Flat Plate",
+        width: float = 10.0,
+        height: float = 10.0,
+        thickness: float = 1.0,
+        commands: Optional[List[str]] = None,
+    ) -> None:
+        super().__init__()
+        self.sans_dae = sans_dae  # do_sans(dae=...), e.g. "event"
+        self.trans_dae = trans_dae  # do_trans(dae=...), e.g. "transmission"
+        self.sans_trans_dae = sans_trans_dae  # SANS/TRANS runs ("" = same as SANS)
+        self.aperture = aperture  # "" = leave unchanged
+        self.geometry = geometry
+        self.width = float(width)  # mm
+        self.height = float(height)  # mm
+        self.thickness = float(thickness)  # mm, default for samples without one
+        self.commands: List[str] = [c for c in (commands or []) if c.strip()]
+
+    def settings(self) -> Dict[str, Any]:
+        """Plain-data copy (what the driver receives)."""
+        return {
+            "sans_dae": self.sans_dae,
+            "trans_dae": self.trans_dae,
+            "sans_trans_dae": self.sans_trans_dae,
+            "aperture": self.aperture,
+            "geometry": self.geometry,
+            "width": self.width,
+            "height": self.width if self.is_disc else self.height,  # a disc: diameter both ways
+            "thickness": self.thickness,
+            "commands": list(self.commands),
+        }
+
+    @property
+    def is_disc(self) -> bool:
+        return self.geometry.strip().lower() == "disc"
+
+    def describe_size(self) -> str:
+        """'diameter 8 mm' for a disc, else '6 x 8 mm' (width x height)."""
+        if self.is_disc:
+            return f"diameter {self.width:g} mm"
+        return f"{self.width:g} \u00d7 {self.height:g} mm"
+
+    def dae_for(self, run_type: "RunType") -> str:
+        if run_type == RunType.TRANS:
+            return self.trans_dae
+        if run_type == RunType.SANS_TRANS:
+            return self.sans_trans_dae or self.sans_dae
+        return self.sans_dae
+
+    def accept(self, visitor: BlockVisitor) -> Any:
+        return visitor.visit_instrument_setup_block(self)
+
+
 # Blocks that are executed directly (everything except loops).
-LEAF_BLOCK_TYPES = (SampleBlock, SampleEnvironmentBlock, WaitBlock)
+LEAF_BLOCK_TYPES = (SampleBlock, SampleEnvironmentBlock, WaitBlock, InstrumentSetupBlock)
 
 
 class LoopBlock(Block):
@@ -154,7 +234,6 @@ class LoopBlock(Block):
 @dataclass
 class SetupConfig:
     instrument_name: str = ""
-    dae_settings: Dict[str, Any] = field(default_factory=dict)
     detector_distances: Dict[str, Any] = field(default_factory=dict)
     rack_init_options: Dict[str, Any] = field(default_factory=dict)
     # rack name -> genie_python block that sets that rack's temperature.
@@ -187,7 +266,7 @@ class Sequence:
     setup: SetupConfig = field(default_factory=SetupConfig)
     samples: Dict[str, Sample] = field(default_factory=dict)
     blocks: List[Block] = field(default_factory=list)
-    schema_version: int = 4
+    schema_version: int = 5
 
     def add_sample(self, sample: Sample) -> None:
         self.samples[sample.id] = sample

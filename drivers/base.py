@@ -39,21 +39,30 @@ class InstrumentDriver(ABC):
     def do_setup(self, config: SetupConfig, should_abort: ShouldAbort) -> None: ...
 
     @abstractmethod
-    def set_sample(self, rack: str, position: str, should_abort: ShouldAbort) -> None: ...
+    def instrument_setup(self, settings: Dict[str, Any], should_abort: ShouldAbort, apply: bool = True) -> None:
+        """An Instrument setup step (InstrumentSetupBlock.settings()): DAE modes,
+        aperture and default thickness for the runs that follow; sample geometry
+        and extra commands are applied straight away (unless apply=False, which
+        only records the settings -- used when continuing a run after a crash)."""
 
     @abstractmethod
     def set_temperature(self, rack: str, value: float, should_abort: ShouldAbort) -> None:
         """Set the temperature of one sample rack. The genie_python block for
         each rack is in config.rack_temperature_blocks (given to do_setup)."""
 
+    # Each run: move the sample changer to `position` of `rack`, set the
+    # instrument up for the run type (do_sans / do_trans) and count.
     @abstractmethod
-    def run_sans(self, duration: Duration, title: str, should_abort: ShouldAbort) -> None: ...
+    def run_sans(self, rack: str, position: str, duration: Duration, title: str,
+                 thickness: Optional[float], should_abort: ShouldAbort) -> None: ...
 
     @abstractmethod
-    def run_trans(self, duration: Duration, title: str, should_abort: ShouldAbort) -> None: ...
+    def run_trans(self, rack: str, position: str, duration: Duration, title: str,
+                  thickness: Optional[float], should_abort: ShouldAbort) -> None: ...
 
     @abstractmethod
-    def run_sans_trans(self, duration: Duration, title: str, should_abort: ShouldAbort) -> None:
+    def run_sans_trans(self, rack: str, position: str, duration: Duration, title: str,
+                       thickness: Optional[float], should_abort: ShouldAbort) -> None:
         """One run recording SANS and transmission (beamstop transmission monitor)."""
 
     @abstractmethod

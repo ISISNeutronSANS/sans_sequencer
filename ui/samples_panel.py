@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Callable, List
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QSortFilterProxyModel, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QHBoxLayout,
@@ -18,7 +18,22 @@ from PySide6.QtWidgets import (
 from ..models import DEFAULT_RACKS, Duration, DurationUnit, RunType, Sample
 from .delegates import ComboDelegate
 from .formatting import UNIT_LABELS
-from .samples_model import COL_NAME, COL_RACK, COL_TYPE, COL_UNIT, SamplesTableModel
+from .samples_model import COL_NAME, COL_RACK, COL_TYPE, COL_UNIT, SORT_ROLE, SamplesTableModel
+
+
+class SamplesSortProxy(QSortFilterProxyModel):
+    """Sorts the pool for display. Dragged / added samples keep the on-screen order."""
+
+    def __init__(self, parent=None) -> None:
+        super().__init__(parent)
+        self.setSortRole(SORT_ROLE)
+
+    def lessThan(self, left, right) -> bool:
+        return self.sourceModel().data(left, SORT_ROLE) < self.sourceModel().data(right, SORT_ROLE)
+
+    def mimeData(self, indexes):
+        ordered = sorted((i for i in indexes if i.isValid()), key=lambda i: (i.row(), i.column()))
+        return self.sourceModel().mimeData([self.mapToSource(i) for i in ordered])
 
 
 class SamplesPanel(QWidget):
@@ -36,8 +51,14 @@ class SamplesPanel(QWidget):
         self.model = model
         self._racks = racks
 
+        self.proxy = SamplesSortProxy(self)
+        self.proxy.setSourceModel(model)
         self.view = QTableView()
-        self.view.setModel(model)
+        self.view.setModel(self.proxy)
+        self.view.setSortingEnabled(True)
+        self.view.horizontalHeader().setSortIndicatorShown(False)
+        self.view.horizontalHeader().sectionClicked.connect(lambda *_: self.view.horizontalHeader().setSortIndicatorShown(True))
+        self.proxy.sort(-1)  # spreadsheet order until a column header is clicked
         self.view.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.view.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.view.setDragEnabled(True)
@@ -66,17 +87,23 @@ class SamplesPanel(QWidget):
         self.to_sequence_button.clicked.connect(
             lambda: self.add_to_sequence_requested.emit(self.selected_sample_ids())
         )
+        self.unsort_button = QPushButton("Spreadsheet order")
+        self.unsort_button.setToolTip("Undo sorting: show the samples in the order they were imported / added")
+        self.unsort_button.clicked.connect(self.reset_sort)
 
         buttons = QHBoxLayout()
         buttons.addWidget(self.import_button)
         buttons.addWidget(self.add_button)
         buttons.addWidget(self.remove_button)
+        buttons.addWidget(self.unsort_button)
         buttons.addStretch(1)
         buttons.addWidget(self.to_sequence_button)
 
         hint = QLabel(
-            "Drag samples into the sequence. Double-click a cell to edit. The Rack column decides which "
-            "rack temperature applies to the sample."
+            "Click a column header to sort (e.g. Type groups the TRANS and SANS runs), then click the first "
+            "and Shift+click the last row to select a block. Drag samples into the sequence, or use "
+            "\u201cAdd to sequence\u201d: they are added in the order shown. Double-click a cell to edit. "
+            "The Rack column decides which rack temperature applies to the sample."
         )
         hint.setWordWrap(True)
         hint.setStyleSheet("color: palette(mid);")
@@ -89,8 +116,13 @@ class SamplesPanel(QWidget):
         self._update_buttons()
 
     def selected_sample_ids(self) -> List[str]:
-        rows = [i.row() for i in self.view.selectionModel().selectedRows()]
-        return self.model.sample_ids_for_rows(rows)
+        """Selected samples in the order shown (sorted or not)."""
+        rows = sorted(i.row() for i in self.view.selectionModel().selectedRows())
+        return self.model.sample_ids_for_rows([self.proxy.mapToSource(self.proxy.index(r, 0)).row() for r in rows])
+
+    def reset_sort(self) -> None:
+        self.proxy.sort(-1)
+        self.view.horizontalHeader().setSortIndicatorShown(False)
 
     def set_locked(self, locked: bool, import_locked: bool | None = None) -> None:
         """Lock pool edits (the Done checkbox always stays usable).
@@ -121,6 +153,6 @@ class SamplesPanel(QWidget):
         )
         self.model.add_samples([sample])
         row = self.model.row_for_sample(sample.id)
-        idx = self.model.index(row, COL_NAME)
+        idx = self.proxy.mapFromSource(self.model.index(row, COL_NAME))
         self.view.setCurrentIndex(idx)
         self.view.edit(idx)

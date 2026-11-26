@@ -45,6 +45,7 @@ FIELD_LABELS = {
     "trans_unit": "TRANS unit",
     "sans_duration": "SANS duration",
     "sans_unit": "SANS unit",
+    "thickness": "Thickness (mm)",
     "notes": "Notes",
     "temperature": "Temperature",
 }

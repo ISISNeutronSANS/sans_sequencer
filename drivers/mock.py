@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from ..models import Duration, DurationUnit, SetupConfig, position_name, temperature_block_for
+from ..instruments.base import default_setup_block
+from ..models import Duration, DurationUnit, RunType, SetupConfig, position_name, temperature_block_for
+from ..scriptgen import format_call, full_title, measure_call
 from .base import InstrumentDriver, ShouldAbort
 
 CallRecord = Tuple[str, Tuple[Any, ...]]
@@ -40,46 +42,61 @@ class MockDriver(InstrumentDriver):
     call_trace: List[CallRecord] = field(default_factory=list)
     setup: SetupConfig = field(default_factory=SetupConfig)
     abandoned: bool = False  # GUI gone: the simulated run is "left counting"
+    settings: Dict[str, Any] = field(default_factory=dict)
+    setpoints: Dict[str, float] = field(default_factory=dict)
 
     def do_setup(self, config: SetupConfig, should_abort: ShouldAbort) -> None:
         self.setup = config
+        self.settings = default_setup_block(config.instrument_name).settings()
         self.call_trace.append(("do_setup", (config,)))
-        self.log(f"would run instrument setup for {config.instrument_name!r}")
+        self.log(f"would connect to {config.instrument_name!r} and load its instrument scripts")
 
-    def set_sample(self, rack: str, position: str, should_abort: ShouldAbort) -> None:
-        self.call_trace.append(("set_sample", (rack, position)))
-        name = position_name(self.setup, rack, position)
-        self.log(f"would move sample changer to {name!r}  # rack {rack} position {position}")
+    def instrument_setup(self, settings: Dict[str, Any], should_abort: ShouldAbort, apply: bool = True) -> None:
+        self.call_trace.append(("instrument_setup", (settings, apply)))
+        self.settings = dict(settings)
+        self.log(
+            f"instrument setup: SANS dae {settings.get('sans_dae')!r}, TRANS dae {settings.get('trans_dae')!r}"
+            + (f", aperture {settings['aperture']!r}" if settings.get("aperture") else "")
+            + f", default thickness {settings.get('thickness', 1):g} mm"
+        )
+        if not apply:
+            return
+        for par in ("Geometry", "Width", "Height"):
+            value = settings.get(par.lower())
+            self.log(f"would call change_sample_par({par!r}, {value if par == 'Geometry' else format(value, 'g')!r})")
+        for command in settings.get("commands") or []:
+            self.log(f"would run {command.strip()}")
 
     def set_temperature(self, rack: str, value: float, should_abort: ShouldAbort) -> None:
         self.call_trace.append(("set_temperature", (rack, value)))
+        self.setpoints[rack] = value
         self.log(f"would call cset({temperature_block_for(self.setup, rack)!r}, {value!r})  # rack {rack}")
 
-    def run_sans(self, duration: Duration, title: str, should_abort: ShouldAbort) -> None:
-        self.call_trace.append(("run_sans", (duration, title)))
-        self.log(f"would begin SANS run {title!r} for {duration.value} {duration.unit.value}")
-        self._simulate_run("SANS", duration, title, should_abort)
+    def run_sans(self, rack, position, duration, title, thickness, should_abort) -> None:
+        self._run(RunType.SANS, rack, position, duration, title, thickness, should_abort)
 
-    def run_trans(self, duration: Duration, title: str, should_abort: ShouldAbort) -> None:
-        self.call_trace.append(("run_trans", (duration, title)))
-        self.log(f"would begin TRANS run {title!r} for {duration.value} {duration.unit.value}")
-        self._simulate_run("TRANS", duration, title, should_abort)
+    def run_trans(self, rack, position, duration, title, thickness, should_abort) -> None:
+        self._run(RunType.TRANS, rack, position, duration, title, thickness, should_abort)
 
-    def run_sans_trans(self, duration: Duration, title: str, should_abort: ShouldAbort) -> None:
-        self.call_trace.append(("run_sans_trans", (duration, title)))
-        self.log(f"would begin SANS/TRANS run {title!r} for {duration.value} {duration.unit.value} (beamstop monitor)")
-        self._simulate_run("SANS/TRANS", duration, title, should_abort)
+    def run_sans_trans(self, rack, position, duration, title, thickness, should_abort) -> None:
+        self._run(RunType.SANS_TRANS, rack, position, duration, title, thickness, should_abort)
 
-    def wait_for(self, duration: Duration, should_abort: ShouldAbort) -> None:
-        self.call_trace.append(("wait_for", (duration,)))
-        self.log(f"would call waitfor({duration.value} {duration.unit.value})")
-        self._simulate_wait(duration, should_abort)
-
-    def _simulate_run(self, mode: str, duration: Duration, title: str, should_abort: ShouldAbort) -> None:
+    def _run(self, run_type: RunType, rack: str, position: str, duration: Duration, title: str,
+             thickness: Optional[float], should_abort: ShouldAbort) -> None:
+        self.call_trace.append((f"run_{run_type.name.lower()}", (rack, position, duration, title, thickness)))
+        title = full_title(title, self.setpoints.get(rack))
+        function, kwargs = measure_call(
+            run_type, title, position_name(self.setup, rack, position), duration, thickness,
+            self.settings or default_setup_block(self.setup.instrument_name).settings(),
+            self.setup.run_mode_blocks.get(run_type.value),
+        )
+        note = "  # beamstop transmission monitor" if run_type == RunType.SANS_TRANS else ""
+        self.log(f"would call {format_call(function, kwargs)}{note}")
         self._notify_run({
             "run_number": None,  # dry run: no DAE run
             "title": title,
-            "mode": mode,
+            "mode": run_type.value,
+            "dae_mode": kwargs.get("dae"),
             "duration": {"value": duration.value, "unit": duration.unit.value},
         })
         self._simulate_wait(duration, should_abort)
@@ -99,6 +116,11 @@ class MockDriver(InstrumentDriver):
     def on_abandon(self) -> None:
         self.call_trace.append(("on_abandon", ()))
         self.abandoned = True
+
+    def wait_for(self, duration: Duration, should_abort: ShouldAbort) -> None:
+        self.call_trace.append(("wait_for", (duration,)))
+        self.log(f"would call waitfor({duration.value} {duration.unit.value})")
+        self._simulate_wait(duration, should_abort)
 
     def _simulate_wait(self, duration: Duration, should_abort: ShouldAbort) -> None:
         if self.sleep_scale <= 0:

@@ -26,7 +26,7 @@ from PySide6.QtCore import QAbstractItemModel, QByteArray, QMimeData, QModelInde
 from PySide6.QtGui import QBrush, QColor, QFont
 
 from ..blocktree import temperature_in_effect
-from ..models import Block, Duration, LoopBlock, SampleBlock, SampleEnvironmentBlock, Sequence, WaitBlock
+from ..models import Block, Duration, InstrumentSetupBlock, LoopBlock, SampleBlock, SampleEnvironmentBlock, Sequence, WaitBlock
 from .formatting import DONE_COLOUR, format_duration, format_number, format_setpoints, format_temperature
 
 BLOCK_MIME = "application/x-sans-sequencer-block-ids"
@@ -39,6 +39,7 @@ _CURRENT_BG = QColor("#ffd966")
 _CURRENT_LOOP_BG = QColor("#fff2cc")
 _ENV_COLOUR = QColor("#1565c0")
 _WAIT_COLOUR = QColor("#6a1b9a")
+_SETUP_COLOUR = QColor("#00695c")
 _INHERITED_COLOUR = QColor("#8a8a8a")
 _STATUS_COLOURS = {
     "completed": QColor("#2e7d32"),
@@ -248,6 +249,8 @@ class SequenceTreeModel(QAbstractItemModel):
             return self._environment_data(block, col, role)
         if isinstance(block, WaitBlock):
             return self._wait_data(block, col, role)
+        if isinstance(block, InstrumentSetupBlock):
+            return self._setup_data(block, col, role)
         return self._sample_data(block, col, role)
 
     def _run_state_data(self, block: Block, col: int, role):
@@ -295,6 +298,48 @@ class SequenceTreeModel(QAbstractItemModel):
             return state
         if role == Qt.ForegroundRole:
             return QBrush(_ENV_COLOUR)
+        return None
+
+    @staticmethod
+    def describe_setup(block: InstrumentSetupBlock) -> str:
+        parts = [f"SANS {block.sans_dae}", f"TRANS {block.trans_dae}"]
+        if block.sans_trans_dae:
+            parts.append(f"SANS/TRANS {block.sans_trans_dae}")
+        if block.aperture:
+            parts.append(f"aperture {block.aperture}")
+        parts.append(f"{block.geometry} {block.describe_size()}")
+        parts.append(f"thickness {block.thickness:g} mm")
+        if block.commands:
+            parts.append(f"{len(block.commands)} command{'s' if len(block.commands) != 1 else ''}")
+        return " \u00b7 ".join(parts)
+
+    def _setup_data(self, block: InstrumentSetupBlock, col: int, role):
+        if role == Qt.DisplayRole:
+            if col == COL_STEP:
+                return f"Instrument setup: {self.describe_setup(block)}"
+            if col == COL_TYPE:
+                return "SETUP"
+        if role == Qt.ToolTipRole:
+            commands = "".join(f"\n    {c}" for c in block.commands)
+            return (
+                "Instrument setup for the runs that follow (until the next Instrument setup step):\n"
+                f"  do_sans(dae={block.sans_dae!r}), do_trans(dae={block.trans_dae!r})"
+                + (f", SANS/TRANS dae={block.sans_trans_dae!r}" if block.sans_trans_dae else "")
+                + f"\n  aperture: {block.aperture or 'unchanged'}"
+                f"\n  sample: {block.geometry}, {block.describe_size()}, "
+                f"default thickness {block.thickness:g} mm"
+                + (f"\n  extra commands:{commands}" if commands else "")
+                + "\nDouble-click to edit."
+            )
+        state = self._run_state_data(block, col, role)
+        if state is not None:
+            return state
+        if role == Qt.ForegroundRole:
+            return QBrush(_SETUP_COLOUR)
+        if role == Qt.FontRole and col == COL_STEP:
+            font = QFont()
+            font.setBold(True)
+            return font
         return None
 
     def _wait_data(self, block: WaitBlock, col: int, role):
@@ -386,7 +431,9 @@ class SequenceTreeModel(QAbstractItemModel):
                 f"{sample.name}\n{sample.run_type.value} at rack {sample.rack}, position {sample.rack_position}\n"
                 f"Rack {sample.rack} temperature in effect: {format_temperature(temperature)} \u00b0C "
                 f"(set by the Temperature step above)\n"
-                f"Duration: {format_duration(sample.duration)}{done_note}\n"
+                f"Duration: {format_duration(sample.duration)}, thickness "
+                f"{format_number(sample.thickness) + ' mm' if sample.thickness is not None else 'default (Instrument setup)'}"
+                f"{done_note}\n"
                 "Tick the box once enough data has been collected for this step. Only this step is "
                 "skipped; other steps measuring the same sample (e.g. at another temperature) still run."
             )
@@ -562,10 +609,15 @@ class SequenceTreeModel(QAbstractItemModel):
         block = WaitBlock(duration)
         return block if self.insert_blocks([block], target, row) else None
 
+    def add_instrument_setup(
+        self, block: InstrumentSetupBlock, target: Optional[LoopBlock] = None, row: Optional[int] = None
+    ) -> Optional[InstrumentSetupBlock]:
+        return block if self.insert_blocks([block], target, row) else None
+
     def update_block(self, block_id: str, **attributes) -> bool:
-        """Change fields of an environment / wait block in place (keeps its id)."""
+        """Change fields of an environment / wait / setup block in place (keeps its id)."""
         block = self.find_block(block_id)
-        if self._locked or not isinstance(block, (SampleEnvironmentBlock, WaitBlock)):
+        if self._locked or not isinstance(block, (SampleEnvironmentBlock, WaitBlock, InstrumentSetupBlock)):
             return False
         for name, value in attributes.items():
             if not hasattr(block, name):

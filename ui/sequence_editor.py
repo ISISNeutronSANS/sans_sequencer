@@ -16,8 +16,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..models import DEFAULT_RACKS, LoopBlock, SampleEnvironmentBlock, WaitBlock
-from .block_dialogs import EnvironmentDialog, WaitDialog
+from ..models import DEFAULT_RACKS, InstrumentSetupBlock, LoopBlock, SampleBlock, SampleEnvironmentBlock, WaitBlock
+from .block_dialogs import EnvironmentDialog, InstrumentSetupDialog, WaitDialog
 from .delegates import RepeatCountDelegate
 from .formatting import describe_estimate
 from .sequence_model import COL_STEP, COL_STATUS, SequenceTreeModel
@@ -26,6 +26,7 @@ from .sequence_model import COL_STEP, COL_STATUS, SequenceTreeModel
 class SequenceEditor(QWidget):
     message = Signal(str)  # short status-bar feedback
     start_from_requested = Signal(str)  # block id: run / continue from this step
+    setup_accepted = Signal(dict)  # values of an Instrument setup step just added / edited
 
     def __init__(
         self,
@@ -33,11 +34,15 @@ class SequenceEditor(QWidget):
         parent=None,
         temperature_range: Callable[[], Optional[Tuple[float, float]]] = lambda: None,
         racks: Callable[[], List[str]] = lambda: list(DEFAULT_RACKS),
+        setup_dialog_options: Callable[[], dict] = lambda: {},
+        new_setup_block: Callable[[], InstrumentSetupBlock] = InstrumentSetupBlock,
     ) -> None:
         super().__init__(parent)
         self.model = model
         self._temperature_range = temperature_range
         self._racks = racks
+        self._setup_dialog_options = setup_dialog_options  # instrument, dae_modes, apertures, ...
+        self._new_setup_block = new_setup_block
 
         self.view = QTreeView()
         self.view.setModel(model)
@@ -64,7 +69,8 @@ class SequenceEditor(QWidget):
         header.resizeSection(COL_STATUS, 110)
 
         self.empty_hint = QLabel(
-            "Drag samples here from the sample pool, or use \u201cAdd to sequence\u201d.\n"
+            "Drag samples here from the sample pool, or use \u201cAdd to sequence\u201d. The sequence starts with "
+            "an Instrument setup step (DAE modes, aperture, sample geometry): double-click it to edit.\n"
             "Use \u201cNew loop\u201d / \u201cWrap in loop\u201d to repeat a group of runs, "
             "\u201cTemperature\u201d to set rack temperatures and \u201cWait\u201d to add a pause. "
             "Tick a sample step once it has enough data to skip its remaining repeats."
@@ -127,6 +133,10 @@ class SequenceEditor(QWidget):
             "Add a temperature step: set one or more rack temperatures, then wait to equilibrate",
         )
         self.add_wait_action = make("Wait\u2026", self.add_wait, "Ctrl+W", "Add a pause (e.g. extra equilibration time)")
+        self.add_setup_action = make(
+            "Instrument setup\u2026", self.add_instrument_setup, tip="Add an Instrument setup step: DAE modes, "
+            "aperture and sample geometry for the runs after it (do_sans / do_trans settings)",
+        )
         self.new_loop_action = make("New loop", self.new_loop, tip="Add an empty repeat loop")
         self.wrap_action = make("Wrap in loop", self.wrap_selection, "Ctrl+L", "Put the selected steps inside a new loop")
         self.unwrap_action = make("Unwrap loop", self.unwrap_selection, tip="Replace the selected loop by its contents")
@@ -142,6 +152,7 @@ class SequenceEditor(QWidget):
         )
         self._start_from_allowed = True
         self._edit_actions: List[Optional[QAction]] = [
+            self.add_setup_action,
             self.add_env_action,
             self.add_wait_action,
             None,
@@ -202,9 +213,25 @@ class SequenceEditor(QWidget):
         parent, row = self._insertion_point()
         self.model.add_wait(dialog.duration(), parent, row)
 
+    def add_instrument_setup(self) -> None:
+        if self.model.locked:
+            return
+        dialog = InstrumentSetupDialog(self, self._new_setup_block(), **self._setup_dialog_options())
+        if dialog.exec() != InstrumentSetupDialog.Accepted:
+            return
+        parent, row = self._insertion_point()
+        self.model.add_instrument_setup(InstrumentSetupBlock(**dialog.values()), parent, row)
+        self.setup_accepted.emit(dialog.values())
+
     def edit_block(self, block) -> None:
         if self.model.locked:
             self.message.emit("Pause the run to edit the sequence")
+            return
+        if isinstance(block, InstrumentSetupBlock):
+            dialog = InstrumentSetupDialog(self, block, title="Edit instrument setup", **self._setup_dialog_options())
+            if dialog.exec() == InstrumentSetupDialog.Accepted:
+                self.model.update_block(block.id, **dialog.values())
+                self.setup_accepted.emit(dialog.values())
             return
         if isinstance(block, SampleEnvironmentBlock):
             dialog = EnvironmentDialog(
@@ -220,7 +247,7 @@ class SequenceEditor(QWidget):
 
     def _on_double_clicked(self, index) -> None:
         block = self.model.block_from_index(index)
-        if isinstance(block, (SampleEnvironmentBlock, WaitBlock)):
+        if isinstance(block, (SampleEnvironmentBlock, WaitBlock, InstrumentSetupBlock)):
             self.edit_block(block)
 
     def wrap_selection(self) -> None:
@@ -317,7 +344,7 @@ class SequenceEditor(QWidget):
 
     def _on_model_changed(self, *_args) -> None:
         has_blocks = bool(self.model.sequence.blocks)
-        self.empty_hint.setVisible(not has_blocks)
+        self.empty_hint.setVisible(not any(isinstance(b, SampleBlock) for b in self.model.iter_blocks()))
         self.summary.setText(describe_estimate(self.model.sequence) if has_blocks else "")
         self._update_actions()
 
@@ -325,7 +352,7 @@ class SequenceEditor(QWidget):
         locked = self.model.locked
         ids = self.selected_block_ids()
         current = self._current_block()
-        for action in (self.new_loop_action, self.add_env_action, self.add_wait_action):
+        for action in (self.new_loop_action, self.add_env_action, self.add_wait_action, self.add_setup_action):
             action.setEnabled(not locked)
         for action in (self.wrap_action, self.duplicate_action, self.delete_action):
             action.setEnabled(bool(ids) and not locked)

@@ -1,6 +1,7 @@
 """Main window: wires the setup form, sample pool, sequence editor and execution panel together."""
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 from typing import Callable, Optional
@@ -22,9 +23,12 @@ from .. import recovery, sequence_io
 from ..examples import build_example_sequence
 from ..executor import ProcessExecutionEngine
 from ..blocktree import iter_blocks
+from ..drivers import instrument_scripts
 from ..drivers.genie_common import InstrumentConfig
+from ..blocktree import iter_steps
+from ..instruments.base import default_setup_block
 from ..recovery import StartPoint
-from ..models import LoopBlock, RunType, SampleBlock, SampleEnvironmentBlock, Sequence, WaitBlock, position_name, rack_names
+from ..models import InstrumentSetupBlock, LoopBlock, RunType, SampleBlock, SampleEnvironmentBlock, Sequence, WaitBlock, position_name, rack_names
 from ..scriptgen import render_script
 from ..worker.runner import SETUP_BLOCK_ID
 from .execution_panel import ExecutionPanel
@@ -93,7 +97,11 @@ class MainWindow(QMainWindow):
 
         self.setup_panel = SetupPanel()
         self.samples_panel = SamplesPanel(self.samples_model, racks=self._racks)
-        self.editor = SequenceEditor(self.tree_model, temperature_range=self._temperature_range, racks=self._racks)
+        self.editor = SequenceEditor(
+            self.tree_model, temperature_range=self._temperature_range, racks=self._racks,
+            setup_dialog_options=self._setup_dialog_options,
+            new_setup_block=lambda: self._default_setup_block(self.sequence.setup.instrument_name),
+        )
 
         self.engine = engine or ProcessExecutionEngine()
         self.execution_panel = ExecutionPanel(
@@ -102,6 +110,7 @@ class MainWindow(QMainWindow):
             describe_block=self._describe_block,
             validate=self.validate_for_run,
             document_path=lambda: str(self.path) if self.path else None,
+            scripts_path=self._scripts_path,
         )
 
         setup_scroll = QScrollArea()
@@ -131,7 +140,7 @@ class MainWindow(QMainWindow):
 
         self._build_menus()
         self._connect()
-        self.set_sequence(Sequence(), path=None, clear_autosave=False)  # keep it for check_for_recovery
+        self.set_sequence(self._new_document(), path=None, clear_autosave=False)  # keep it for check_for_recovery
         self.resize(1400, 860)
 
         if start_engine and engine is None:
@@ -173,6 +182,7 @@ class MainWindow(QMainWindow):
         act(run_menu, "&Live run\u2026", lambda: self.execution_panel.start_run("genie"), "Shift+F5")
         run_menu.addAction(self.editor.start_from_action)
         run_menu.addSeparator()
+        act(run_menu, "Instrument &scripts folder\u2026", self.choose_scripts_folder)
         self.auto_recover_action = act(run_menu, "Continue &automatically after a crash", self._toggle_auto_recover)
         self.auto_recover_action.setCheckable(True)
         self.auto_recover_action.setChecked(self._settings.value("auto_recover", False, type=bool))
@@ -202,6 +212,7 @@ class MainWindow(QMainWindow):
         self.tree_model.done_changed.connect(self._on_done_changed)
         self.setup_panel.instrument_changed.connect(lambda *_: self.tree_model.refresh())
         self.setup_panel.instrument_changed.connect(self._on_instrument_changed)
+        self.setup_panel.instrument_changed.connect(self._adapt_setup_blocks)
         self.setup_panel.check_requested.connect(self.check_instrument)
         self.instrument_service.status_changed.connect(
             lambda status: self.status_banner.show_status(status, self.sequence.setup.instrument_name)
@@ -214,6 +225,7 @@ class MainWindow(QMainWindow):
         self.samples_panel.remove_requested.connect(self.remove_samples)
         self.editor.message.connect(lambda text: self.statusBar().showMessage(text, 4000))
         self.editor.start_from_requested.connect(self.start_from)
+        self.editor.setup_accepted.connect(self._remember_setup)
         self.execution_panel.worker_crashed.connect(self._on_worker_crashed)
         self.execution_panel.run_started.connect(self._on_run_started)
         self.execution_panel.run_stopped.connect(self._on_run_stopped)
@@ -288,9 +300,59 @@ class MainWindow(QMainWindow):
             return self.save_sequence()
         return answer == QMessageBox.Discard
 
+    def _new_document(self) -> Sequence:
+        """An empty sequence: just the Instrument setup step, for the current (or last
+        used) instrument, with the setup remembered for it."""
+        instrument = self.sequence.setup.instrument_name or str(self._settings.value("last_instrument", "") or "")
+        if instrument and not self._profile_exists(instrument):
+            instrument = ""
+        sequence = Sequence()
+        if instrument:
+            from ..instruments.base import default_setup
+            sequence.setup = default_setup(instrument)
+        sequence.blocks = [self._default_setup_block(instrument)]
+        return sequence
+
+    @staticmethod
+    def _profile_exists(name: str) -> bool:
+        from ..instruments.base import load_profile
+        return load_profile(name) is not None
+
+    # ------------------------------------------- remembered instrument setup
+
+    def _setup_key(self, instrument: str) -> str:
+        return f"setup_defaults/{instrument.upper()}"
+
+    def _remembered_setup(self, instrument: str) -> dict:
+        if not instrument:
+            return {}
+        try:
+            data = json.loads(str(self._settings.value(self._setup_key(instrument), "") or "{}"))
+        except ValueError:
+            return {}
+        known = InstrumentSetupBlock().settings()
+        return {k: v for k, v in data.items() if k in known} if isinstance(data, dict) else {}
+
+    def _default_setup_block(self, instrument: str) -> InstrumentSetupBlock:
+        """The instrument's profile defaults, overridden by the setup last accepted for it."""
+        block = default_setup_block(instrument)
+        for key, value in self._remembered_setup(instrument).items():
+            setattr(block, key, list(value) if key == "commands" else value)
+        return block
+
+    def _remember_setup(self, values: dict) -> None:
+        """An Instrument setup step was accepted: make it this instrument's default
+        (new sequences and new setup steps start from it, also after a restart)."""
+        instrument = self.sequence.setup.instrument_name
+        if not instrument:
+            return
+        self._settings.setValue(self._setup_key(instrument), json.dumps(dict(values)))
+        self._settings.setValue("last_instrument", instrument)
+        self._settings.sync()
+
     def new_sequence(self) -> None:
         if self._confirm_discard():
-            self.set_sequence(Sequence(), None)
+            self.set_sequence(self._new_document(), None)
 
     def load_example(self) -> None:
         if self._confirm_discard():
@@ -358,7 +420,7 @@ class MainWindow(QMainWindow):
             return
         if wizard.replace_existing:
             self.sequence.samples.clear()
-            self.sequence.blocks.clear()
+            self.sequence.blocks[:] = [self._default_setup_block(self.sequence.setup.instrument_name)]
             self.tree_model.set_sequence(self.sequence)
             self.samples_model.set_sequence(self.sequence)
         self.samples_model.add_samples(wizard.samples)
@@ -440,8 +502,39 @@ class MainWindow(QMainWindow):
                     f"Temperature setpoint(s) {', '.join(format_number(t) for t in bad)} \u00b0C are outside the "
                     f"{self.sequence.setup.instrument_name} range {lo:g} to {hi:g} \u00b0C."
                 )
+        problem = self._validate_setup_steps(mode)
+        if problem:
+            return problem
         if mode == "genie":
             return self._validate_against_instrument()
+        return None
+
+    def _validate_setup_steps(self, mode: str) -> Optional[str]:
+        """An Instrument setup step must come before the first run; live runs need the
+        instrument scripts and DAE modes they define."""
+        for step in iter_steps(self.sequence.blocks):
+            if isinstance(step.block, InstrumentSetupBlock):
+                break
+            if isinstance(step.block, SampleBlock) and not step.block.done:
+                return ("The first run comes before any Instrument setup step. Add one at the start "
+                        "(Instrument setup\u2026 in the sequence toolbar): it sets the DAE modes and sample "
+                        "geometry that do_sans / do_trans use.")
+        if mode != "genie":
+            return None
+        profile = self.setup_panel.profile
+        module = profile.scripts_module if profile else ""
+        problem = instrument_scripts.check(self._scripts_path(), module)
+        if problem:
+            return f"Live runs use the ISIS instrument scripts, but {problem}."
+        modes = set(instrument_scripts.dae_modes(self._scripts_path(), module))
+        if modes:
+            bad = sorted({
+                m for b in iter_blocks(self.sequence.blocks) if isinstance(b, InstrumentSetupBlock)
+                for m in (b.sans_dae, b.trans_dae, b.sans_trans_dae) if m and m not in modes
+            })
+            if bad:
+                return (f"DAE mode(s) {', '.join(bad)} are not defined in {module} "
+                        f"(available: {', '.join(sorted(modes))}). Edit the Instrument setup step.")
         return None
 
     def _validate_against_instrument(self) -> Optional[str]:
@@ -506,6 +599,61 @@ class MainWindow(QMainWindow):
             self._set_dirty(True)
             self.statusBar().showMessage("Rack links updated from the instrument configuration", 6000)
 
+    def _scripts_path(self) -> Optional[str]:
+        return instrument_scripts.find_scripts_path(str(self._settings.value("scripts_path", "") or "") or None)
+
+    def choose_scripts_folder(self) -> None:
+        start = self._scripts_path() or str(Path.home())
+        path = QFileDialog.getExistingDirectory(self, "ISIS InstrumentScripts folder", start)
+        if not path:
+            return
+        if not instrument_scripts.is_scripts_folder(path):
+            QMessageBox.warning(self, "Not an InstrumentScripts folder",
+                                f"{path} does not contain technique/sans/instrument.py.")
+            return
+        self._settings.setValue("scripts_path", path)
+        self.execution_panel.refresh_live_availability()
+        self.statusBar().showMessage(f"Instrument scripts: {path}", 6000)
+
+    def _setup_dialog_options(self) -> dict:
+        profile = self.setup_panel.profile
+        if profile is None:
+            return {}
+        return {
+            "instrument": profile.name,
+            "dae_modes": instrument_scripts.dae_modes(self._scripts_path(), profile.scripts_module),
+            "apertures": profile.apertures,
+            "beamstop_transmission_monitor": profile.beamstop_transmission_monitor,
+        }
+
+    def _adapt_setup_blocks(self, name: str) -> None:
+        """The user switched instrument: a sequence without runs yet takes the setup
+        remembered for that instrument; otherwise drop settings it does not have."""
+        if name:
+            self._settings.setValue("last_instrument", name)
+        if not any(isinstance(b, SampleBlock) for b in iter_blocks(self.sequence.blocks)):
+            remembered = self._default_setup_block(name)
+            for i, block in enumerate(self.sequence.blocks):
+                if isinstance(block, InstrumentSetupBlock):
+                    remembered.id = block.id
+                    self.sequence.blocks[i] = remembered
+                    break
+            self.tree_model.set_sequence(self.sequence)
+            self.editor.view.expandAll()
+            return
+        profile = self.setup_panel.profile
+        defaults = default_setup_block(name)
+        for block in iter_blocks(self.sequence.blocks):
+            if not isinstance(block, InstrumentSetupBlock):
+                continue
+            if block.aperture and profile is not None and block.aperture not in profile.apertures:
+                block.aperture = ""
+            if profile is not None and not profile.beamstop_transmission_monitor:
+                block.sans_trans_dae = ""
+            elif not block.sans_trans_dae:
+                block.sans_trans_dae = defaults.sans_trans_dae
+        self.tree_model.refresh()
+
     def _toggle_banner(self, checked: bool) -> None:
         self.status_banner.setVisible(checked)
         self._settings.setValue("show_banner", checked)
@@ -523,7 +671,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Cannot generate script", problem)
             return
         stem = self.path.name.split(".")[0] if self.path else "sans_sequence"
-        ScriptDialog(render_script(self.sequence), f"{stem}.py", self).exec()
+        ScriptDialog(render_script(self.sequence, stem), f"{stem}.py", self).exec()
 
     def _describe_block(self, block_id: str) -> Optional[str]:
         block = self.tree_model.find_block(block_id)
@@ -535,6 +683,8 @@ class MainWindow(QMainWindow):
             return f"temperature \u2192 {format_setpoints(block.setpoints)}{eq}"
         if isinstance(block, WaitBlock):
             return f"waiting {format_duration(block.duration)}"
+        if isinstance(block, InstrumentSetupBlock):
+            return f"instrument setup ({SequenceTreeModel.describe_setup(block)})"
         return None
 
     def _set_editing_locked(self, locked: bool, paused_run: bool = False) -> None:
@@ -839,6 +989,8 @@ class MainWindow(QMainWindow):
             f"About {APP_NAME}",
             f"<b>{APP_NAME}</b><br>Build SANS/TRANS run sequences for ISIS SANS instruments, "
             "dry-run them, and generate genie_python scripts.<br><br>"
+            "Data are collected with the ISIS instrument scripts (do_sans / do_trans), set up by the "
+            "Instrument setup step at the start of the sequence.<br><br>"
             "Samples sit in racks with independent temperature control; Temperature steps in the "
             "sequence set each rack's setpoint. Pause a run to edit the remaining steps, and tick a "
             "sample step once it has enough data to skip its remaining repeats.<br><br>"

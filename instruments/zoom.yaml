@@ -1,4 +1,4 @@
-# Instrument profile. Temperature range and DAE defaults are PLACEHOLDERS to
+# Instrument profile. Temperature range and defaults are PLACEHOLDERS to
 # be confirmed with the ZOOM instrument scientists before live use.
 name: ZOOM
 description: ISIS ZOOM small-angle scattering instrument
@@ -8,11 +8,6 @@ genie_instrument: NDXZOOM
 # TRANS time is measured as one combined SANS/TRANS run.
 beamstop_transmission_monitor: true
 temperature_range: [-10.0, 120.0]
-dae_settings:
-  wiring_table: ""
-  detector_table: ""
-  spectra_table: ""
-  period_count: 1
 detector_distances:
   rear_detector_mm: 4000
 rack_init_options:
@@ -42,3 +37,15 @@ run_mode_blocks:
 rack_temperature_blocks:
   T: julabo1_SP
   B: julabo2_SP
+# ISIS InstrumentScripts (github.com/ISISNeutronMuon/InstrumentScripts) used for
+# data collection: runs are set up with instrument.zoom.sans do_sans() / do_trans().
+# The defaults below fill a new sequence's "Instrument setup" step.
+instrument_scripts:
+  package: instrument.zoom          # imported by generated scripts (from instrument.zoom import *)
+  module: instrument.zoom.sans      # imported by the live driver (do_sans, do_trans, obj)
+  sans_dae: event
+  trans_dae: transmission
+  # SANS/TRANS uses the transmission monitor on the beamstop: a normal SANS (event) run
+  sans_trans_dae: event
+  # aperture names accepted by set_aperture (set_aperture is not implemented for ZOOM)
+  apertures: []

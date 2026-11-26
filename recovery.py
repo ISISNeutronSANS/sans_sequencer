@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from .blocktree import Step, iter_steps
-from .models import Block, LoopBlock, SampleBlock, SampleEnvironmentBlock, Sequence
+from .models import Block, InstrumentSetupBlock, LoopBlock, SampleBlock, SampleEnvironmentBlock, Sequence
 
 CHECKPOINT_FILE = "run_checkpoint.json"
 DOCUMENT_FILE = "document_autosave.json"
@@ -213,6 +213,18 @@ def setpoints_before(blocks: List[Block], start: StartPoint) -> Dict[str, float]
         if isinstance(step.block, SampleEnvironmentBlock):
             current.update(step.block.setpoints)
     return current
+
+
+def setup_before(blocks: List[Block], start: StartPoint) -> Optional[InstrumentSetupBlock]:
+    """The Instrument setup step in effect when execution reaches `start`
+    (None if no setup step comes before it)."""
+    steps = list(iter_steps(blocks))
+    i = step_index(blocks, start, steps)
+    found = None
+    for step in steps[: i if i is not None else 0]:
+        if isinstance(step.block, InstrumentSetupBlock):
+            found = step.block
+    return found
 
 
 def runs_before(sequence: Sequence, start: Optional[StartPoint]) -> int:
