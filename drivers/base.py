@@ -50,19 +50,23 @@ class InstrumentDriver(ABC):
         """Set the temperature of one sample rack. The genie_python block for
         each rack is in config.rack_temperature_blocks (given to do_setup)."""
 
-    # Each run: move the sample changer to `position` of `rack`, set the
-    # instrument up for the run type (do_sans / do_trans) and count.
+    # Each run: move the sample changer to `position` of `rack`, set sample
+    # ID / MEAS:ID, set the instrument up for the run type (do_sans / do_trans)
+    # and count.
     @abstractmethod
     def run_sans(self, rack: str, position: str, duration: Duration, title: str,
-                 thickness: Optional[float], should_abort: ShouldAbort) -> None: ...
+                 thickness: Optional[float], sample_uuid: str = "", meas_id: str = "",
+                 background_uuid: str = "", should_abort: ShouldAbort = lambda: False) -> None: ...
 
     @abstractmethod
     def run_trans(self, rack: str, position: str, duration: Duration, title: str,
-                  thickness: Optional[float], should_abort: ShouldAbort) -> None: ...
+                  thickness: Optional[float], sample_uuid: str = "", meas_id: str = "",
+                  background_uuid: str = "", should_abort: ShouldAbort = lambda: False) -> None: ...
 
     @abstractmethod
     def run_sans_trans(self, rack: str, position: str, duration: Duration, title: str,
-                       thickness: Optional[float], should_abort: ShouldAbort) -> None:
+                       thickness: Optional[float], sample_uuid: str = "", meas_id: str = "",
+                       background_uuid: str = "", should_abort: ShouldAbort = lambda: False) -> None:
         """One run recording SANS and transmission (beamstop transmission monitor)."""
 
     @abstractmethod

@@ -64,6 +64,13 @@ class Sample:
     source_row: Optional[int] = None
     raw: Dict[str, Any] = field(default_factory=dict)
     id: str = field(default_factory=lambda: str(uuid.uuid4()))
+    # Persistent UUID identifying the physical sample (shared by TRANS/SANS runs
+    # from the same spreadsheet row and written to ISIS sample_pars['ID']).
+    sample_uuid: str = field(default_factory=lambda: str(uuid.uuid4()))
+    # Background sample to subtract: name used in run title `{name}_{background}`
+    # and UUID written to ISIS sample_pars['MEAS:SUBID'].
+    background: str = ""
+    background_uuid: str = ""
 
 
 class BlockVisitor(ABC):
@@ -100,10 +107,13 @@ class SampleBlock(Block):
     (say at another temperature) still run. Toggleable at any time, even mid-run.
     """
 
-    def __init__(self, sample_id: str, done: bool = False) -> None:
+    def __init__(self, sample_id: str, done: bool = False, meas_id: str = "") -> None:
         super().__init__()
         self.sample_id = sample_id
         self.done = done
+        # Measurement UUID (ISIS sample_pars['MEAS:ID']), assigned by condition
+        # (physical sample, rack temperature/thermal segment, instrument setup).
+        self.meas_id = meas_id
 
     def accept(self, visitor: BlockVisitor) -> Any:
         return visitor.visit_sample_block(self)
@@ -119,12 +129,21 @@ class SampleEnvironmentBlock(Block):
     that point in the sequence.
     """
 
-    def __init__(self, setpoints: Dict[str, float], equilibration: Optional[Duration] = None) -> None:
+    def __init__(
+        self,
+        setpoints: Dict[str, float],
+        equilibration: Optional[Duration] = None,
+        new_meas_id: bool = True,
+    ) -> None:
         super().__init__()
         if not setpoints:
             raise ValueError("a sample-environment block needs at least one rack setpoint")
         self.setpoints: Dict[str, float] = {str(k): float(v) for k, v in setpoints.items()}
         self.equilibration = equilibration
+        # When True (default), returning to a previously measured temperature
+        # (e.g. on cooling) allocates a new MEAS:ID. Set False to reuse the
+        # MEAS:ID from the earlier visit to the same temperature.
+        self.new_meas_id = bool(new_meas_id)
 
     def accept(self, visitor: BlockVisitor) -> Any:
         return visitor.visit_environment_block(self)
@@ -266,7 +285,7 @@ class Sequence:
     setup: SetupConfig = field(default_factory=SetupConfig)
     samples: Dict[str, Sample] = field(default_factory=dict)
     blocks: List[Block] = field(default_factory=list)
-    schema_version: int = 5
+    schema_version: int = 7
 
     def add_sample(self, sample: Sample) -> None:
         self.samples[sample.id] = sample

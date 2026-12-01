@@ -12,8 +12,8 @@ from ..models import Duration, DurationUnit, RunType, Sample, Sequence, normaliz
 from .formatting import UNIT_LABELS, format_number
 from .sequence_model import SAMPLE_MIME, encode_ids
 
-COL_NAME, COL_RACK, COL_POSITION, COL_VALUE, COL_UNIT, COL_TYPE, COL_THICK, COL_USED = range(8)
-HEADERS = ["Name", "Rack", "Position", "Duration", "Unit", "Type", "Thick (mm)", "Used"]
+COL_NAME, COL_RACK, COL_POSITION, COL_VALUE, COL_UNIT, COL_TYPE, COL_THICK, COL_BACKGROUND, COL_SAMPLE_ID, COL_BG_UUID, COL_USED = range(11)
+HEADERS = ["Name", "Rack", "Position", "Duration", "Unit", "Type", "Thick (mm)", "Background", "Sample ID", "Background ID", "Used"]
 _LABEL_TO_UNIT = {label: unit for unit, label in UNIT_LABELS.items()}
 
 # Role giving a value to sort by (numbers as numbers, run types in measurement order).
@@ -129,7 +129,7 @@ class SamplesTableModel(QAbstractTableModel):
         if not index.isValid():
             return Qt.NoItemFlags
         flags = Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsDragEnabled
-        if index.column() != COL_USED and not self._locked:
+        if index.column() not in (COL_USED, COL_SAMPLE_ID) and not self._locked:
             flags |= Qt.ItemIsEditable
         return flags
 
@@ -155,6 +155,12 @@ class SamplesTableModel(QAbstractTableModel):
                 return sample.run_type.value
             if col == COL_THICK:
                 return "" if sample.thickness is None else format_number(sample.thickness)
+            if col == COL_BACKGROUND:
+                return sample.background
+            if col == COL_SAMPLE_ID:
+                return sample.sample_uuid
+            if col == COL_BG_UUID:
+                return sample.background_uuid
             if col == COL_USED:
                 count = self._usage.get(sample.id, 0)
                 return f"\u00d7{count}" if count else ""
@@ -175,10 +181,33 @@ class SamplesTableModel(QAbstractTableModel):
                     "Sample rack holding this sample. Each rack has its own temperature control:\n"
                     "the sample is measured at its rack's setpoint (set by Temperature steps)."
                 )
+            if col == COL_BACKGROUND:
+                return (
+                    "Background sample name to subtract from SANS scattering.\n"
+                    "Included in the run title as {sample}_{background}."
+                )
+            if col == COL_SAMPLE_ID:
+                return (
+                    f"Sample ID (UUID): {sample.sample_uuid}\n"
+                    "Written to ISIS sample parameters via g.change_sample_par('ID', ...).\n"
+                    "Shared by TRANS and SANS runs of the same physical sample."
+                )
+            if col == COL_BG_UUID:
+                return (
+                    f"Background UUID (MEAS:SUBID): {sample.background_uuid or '<none>'}\n"
+                    "Written to ISIS sample parameters via g.change_sample_par('MEAS:SUBID', ...).\n"
+                    "Double-click to edit."
+                )
             count = self._usage.get(sample.id, 0)
             usage = f"Used {count} time{'s' if count != 1 else ''} in the sequence" if count else "Not yet used in the sequence"
             row_note = f"\nImported from spreadsheet row {sample.source_row + 2}" if sample.source_row is not None else ""
-            return f"Rack {sample.rack}, position {sample.rack_position}\n{usage}{row_note}\nDrag into the sequence to add a run."
+            return (
+                f"Rack {sample.rack}, position {sample.rack_position}\n"
+                f"Background: {sample.background or '<none>'}\n"
+                f"Sample ID: {sample.sample_uuid}\n"
+                f"Background ID: {sample.background_uuid or '<none>'}\n"
+                f"{usage}{row_note}\nDrag into the sequence to add a run."
+            )
         return None
 
     def _sort_key(self, sample: Sample, col: int, row: int):
@@ -196,6 +225,12 @@ class SamplesTableModel(QAbstractTableModel):
             return (_TYPE_ORDER[sample.run_type], row)
         if col == COL_THICK:
             return (sample.thickness is None, sample.thickness or 0.0)
+        if col == COL_BACKGROUND:
+            return (sample.background.lower(), row)
+        if col == COL_SAMPLE_ID:
+            return (sample.sample_uuid, row)
+        if col == COL_BG_UUID:
+            return (sample.background_uuid, row)
         if col == COL_USED:
             return (self._usage.get(sample.id, 0), row)
         return (row,)
@@ -233,6 +268,10 @@ class SamplesTableModel(QAbstractTableModel):
                 if value is not None and value <= 0:
                     return False
                 sample.thickness = value
+            elif col == COL_BACKGROUND:
+                sample.background = text
+            elif col == COL_BG_UUID:
+                sample.background_uuid = text
             else:
                 return False
         except ValueError:

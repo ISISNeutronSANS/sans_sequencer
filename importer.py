@@ -21,6 +21,7 @@ of ImportSession.run().
 from __future__ import annotations
 
 import csv
+import uuid
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -36,10 +37,15 @@ OPTIONAL_FIELDS = (
     "sans_duration",
     "sans_unit",
     "thickness",
+    "background",
+    "background_uuid",
     "notes",
+    "sample_uuid",
 )
 ALL_FIELDS = REQUIRED_FIELDS + OPTIONAL_FIELDS
 DURATION_FIELDS = {"trans": ("trans_duration", "trans_unit"), "sans": ("sans_duration", "sans_unit")}
+SAMPLE_UUID_HEADER = "Sample ID"
+BACKGROUND_UUID_HEADER = "Background UUID"
 
 RawTable = Tuple[List[str], List[Dict[str, str]]]  # (unique headers, rows keyed by them)
 
@@ -127,31 +133,37 @@ def _unique_headers(raw: List[str]) -> List[str]:
 
 
 def load_table(path: str | Path) -> RawTable:
+    headers, indexed_rows = _load_table_with_rows(path)
+    return headers, [row for _row_num, row in indexed_rows]
+
+
+def _load_table_with_rows(path: str | Path) -> Tuple[List[str], List[Tuple[int, Dict[str, str]]]]:
     path = Path(path)
     if path.suffix.lower() == ".csv":
-        return _load_csv(path)
+        return _load_csv_with_rows(path)
     if path.suffix.lower() in (".xlsx", ".xlsm"):
-        return _load_xlsx(path)
+        return _load_xlsx_with_rows(path)
     raise ValueError(f"unsupported spreadsheet format: {path.suffix!r}")
 
 
-def _to_table(rows: List[List[str]]) -> RawTable:
-    # drop trailing empty columns (e.g. formatted but unused) and empty rows
+def _to_table_with_rows(rows: List[List[str]]) -> Tuple[List[str], List[Tuple[int, Dict[str, str]]]]:
+    # drop trailing empty columns (e.g. formatted but unused) and empty rows,
+    # keeping each non-empty row's 0-based data row index (excel row - 2).
     width = max((max((i + 1 for i, v in enumerate(r) if str(v).strip()), default=0) for r in rows), default=0)
     if not rows or width == 0:
         return [], []
     headers = _unique_headers([str(v) for v in (rows[0] + [""] * width)[:width]])
-    data = []
-    for row in rows[1:]:
+    data: List[Tuple[int, Dict[str, str]]] = []
+    for data_idx, row in enumerate(rows[1:]):
         cells = [str(v).strip() for v in (row + [""] * width)[:width]]
         if any(cells):
-            data.append(dict(zip(headers, cells)))
+            data.append((data_idx, dict(zip(headers, cells))))
     return headers, data
 
 
-def _load_csv(path: Path) -> RawTable:
+def _load_csv_with_rows(path: Path) -> Tuple[List[str], List[Tuple[int, Dict[str, str]]]]:
     with path.open(newline="", encoding="utf-8-sig") as f:
-        return _to_table([list(r) for r in csv.reader(f)])
+        return _to_table_with_rows([list(r) for r in csv.reader(f)])
 
 
 def _cell_text(value) -> str:
@@ -162,14 +174,14 @@ def _cell_text(value) -> str:
     return str(value)
 
 
-def _load_xlsx(path: Path) -> RawTable:
+def _load_xlsx_with_rows(path: Path) -> Tuple[List[str], List[Tuple[int, Dict[str, str]]]]:
     import openpyxl
 
     workbook = openpyxl.load_workbook(path, read_only=True, data_only=True)
     sheet = workbook.active
     rows = [[_cell_text(v) for v in row] for row in sheet.iter_rows(values_only=True)]
     workbook.close()
-    return _to_table(rows)
+    return _to_table_with_rows(rows)
 
 
 # ------------------------------------------------------------------- mapping
@@ -204,6 +216,24 @@ def _is_unit(n: str) -> bool:
     return n.startswith("unit") or n.endswith("unit") or n.endswith("units")
 
 
+def _is_sample_uuid(n: str) -> bool:
+    return n in ("sampleid", "sampleuuid", "uuid", "id")
+
+
+def _is_background_uuid(n: str) -> bool:
+    return (
+        n in ("backgrounduuid", "backgroundid", "bguuid", "bgid", "bkguuid", "bkgid", "meassubid", "subid")
+        or ("background" in n and ("uuid" in n or "id" in n))
+    )
+
+
+def _is_background(n: str) -> bool:
+    return (
+        n in ("background", "bg", "bkg", "backgroundname", "backgroundtitle", "backgroundsample", "bkgname")
+        or (n.startswith("background") and "uuid" not in n and "id" not in n)
+    )
+
+
 def suggest_mapping(headers: SequenceType[str]) -> ColumnMapping:
     norm = [_normalize_header(h) for h in headers]
     result: Dict[str, Optional[str]] = {f: None for f in ALL_FIELDS}
@@ -229,7 +259,10 @@ def suggest_mapping(headers: SequenceType[str]) -> ColumnMapping:
                 result[unit_field] = headers[nxt]
                 used.add(headers[nxt])
     pick("thickness", lambda n: n.startswith(("thick", "pathlength", "path length")))
+    pick("background_uuid", _is_background_uuid)
+    pick("background", _is_background)
     pick("notes", lambda n: n.startswith(("note", "comment", "description", "remark")))
+    pick("sample_uuid", _is_sample_uuid)
     return ColumnMapping(mapping=result)
 
 
@@ -262,6 +295,7 @@ class RowValidator:
     # instrument has a transmission monitor on the beamstop (None = unknown)
     beamstop_transmission_monitor: Optional[bool] = None
     mapping: ColumnMapping = field(default_factory=lambda: ColumnMapping({}))
+    regenerate_uuids: bool = False
 
     def _duration(self, row_index: int, normalized: Dict[str, str], kind: str, result: ValidationResult):
         dur_field, unit_field = DURATION_FIELDS[kind]
@@ -337,6 +371,10 @@ class RowValidator:
                     "transmission monitor (add a TRANS time, or change the type to SANS)",
                     Severity.WARNING,
                 )
+        existing_uuid = normalized.get("sample_uuid", "").strip()
+        sample_uuid = existing_uuid if (existing_uuid and not self.regenerate_uuids) else str(uuid.uuid4())
+        background = normalized.get("background", "").strip()
+        background_uuid = normalized.get("background_uuid", "").strip()
         return [
             Sample(
                 name=normalized["name"],
@@ -347,6 +385,9 @@ class RowValidator:
                 thickness=thickness,
                 source_row=row_index,
                 raw=dict(normalized),
+                sample_uuid=sample_uuid,
+                background=background,
+                background_uuid=background_uuid,
             )
             for run_type, duration in runs
         ]
@@ -374,8 +415,13 @@ class ImportSession:
     beamstop_transmission_monitor: Optional[bool] = None
     instrument_name: str = ""
 
-    def run(self, path: str | Path, mapping: ColumnMapping) -> Tuple[List[Sample], ValidationResult]:
-        headers, raw_rows = load_table(path)
+    def run(
+        self,
+        path: str | Path,
+        mapping: ColumnMapping,
+        regenerate_uuids: bool = False,
+    ) -> Tuple[List[Sample], ValidationResult]:
+        headers, indexed_rows = _load_table_with_rows(path)
         result = ValidationResult()
         for header in temperature_like_headers(headers):
             result.add(
@@ -393,10 +439,10 @@ class ImportSession:
         if mapping.header_for("trans_duration") is None and mapping.header_for("sans_duration") is None:
             result.add(None, "sans_duration", "map at least a SANS or a TRANS duration column", Severity.ERROR)
             return [], result
-        validator = RowValidator(self.racks, self.beamstop_transmission_monitor, mapping)
+        validator = RowValidator(self.racks, self.beamstop_transmission_monitor, mapping, regenerate_uuids)
 
         samples: List[Sample] = []
-        for row_index, raw_row in enumerate(raw_rows):
+        for row_index, raw_row in indexed_rows:
             normalized = normalize_row(raw_row, mapping)
             if not any(normalized.values()):
                 continue  # skip fully blank rows
@@ -405,7 +451,205 @@ class ImportSession:
         _check_duplicate_positions(samples, result)
         error_rows = {i.row_index for i in result.issues if i.severity == Severity.ERROR}
         samples = [s for s in samples if s.source_row not in error_rows]
+        _resolve_background_uuids(samples, regenerate_uuids=regenerate_uuids)
+        _warn_missing_background_uuids(samples, result)
         return samples, result
+
+
+def _resolve_background_uuids(samples: List[Sample], regenerate_uuids: bool = False) -> None:
+    """Fill in `background_uuid` from another sample in the same spreadsheet when
+    `background` matches that sample's name (if blank, or when regenerating UUIDs)."""
+    name_to_uuids: Dict[str, set[str]] = {}
+    for s in samples:
+        key = s.name.strip().lower()
+        if key:
+            name_to_uuids.setdefault(key, set()).add(s.sample_uuid)
+    unique_by_name = {k: next(iter(v)) for k, v in name_to_uuids.items() if len(v) == 1}
+    for s in samples:
+        if not s.background:
+            continue
+        matched = unique_by_name.get(s.background.strip().lower())
+        if matched and (not s.background_uuid or regenerate_uuids):
+            s.background_uuid = matched
+
+
+def _warn_missing_background_uuids(samples: List[Sample], result: ValidationResult) -> None:
+    """Warn once per physical sample row that has no Background UUID (MEAS:SUBID)."""
+    seen_rows: set = set()
+    for s in samples:
+        if s.source_row in seen_rows:
+            continue
+        seen_rows.add(s.source_row)
+        if not s.background_uuid:
+            if s.background:
+                msg = (
+                    f"no Background UUID supplied for background {s.background!r} — "
+                    "consider adding a Background UUID (MEAS:SUBID)"
+                )
+            else:
+                msg = "no Background UUID supplied — consider adding one (MEAS:SUBID) if a background is subtracted"
+            result.add(s.source_row, "background_uuid", msg, Severity.WARNING)
+
+
+def has_existing_uuids(raw_rows: SequenceType[Dict[str, str]], mapping: ColumnMapping) -> bool:
+    """True if the mapped Sample ID column already has at least one non-empty value."""
+    header = mapping.header_for("sample_uuid")
+    if not header:
+        return False
+    return any(str(row.get(header, "")).strip() for row in raw_rows)
+
+
+def all_rows_have_uuids(samples: SequenceType[Sample]) -> bool:
+    """True if every imported sample already had a non-empty Sample ID in the spreadsheet."""
+    return bool(samples) and all(bool(s.raw.get("sample_uuid", "").strip()) for s in samples)
+
+
+def suggest_new_spreadsheet_path(path: str | Path) -> Path:
+    """Suggest a non-clobbering sibling filename, e.g. samples_new_ids.xlsx."""
+    src = Path(path)
+    candidate = src.with_name(f"{src.stem}_new_ids{src.suffix}")
+    counter = 2
+    while candidate.exists():
+        candidate = src.with_name(f"{src.stem}_new_ids_{counter}{src.suffix}")
+        counter += 1
+    return candidate
+
+
+def write_sample_uuids(
+    src_path: str | Path,
+    dest_path: str | Path,
+    samples: SequenceType[Sample],
+    header_name: Optional[str] = None,
+    bg_header_name: Optional[str] = None,
+) -> int:
+    """Write each imported sample's `sample_uuid` (and any `background_uuid`) back
+    to the spreadsheet.
+
+    Preserves the existing workbook/sheet structure and formatting (for .xlsx/.xlsm)
+    or CSV rows. If `header_name` is already present in the header row, that column
+    is updated; otherwise a new column headed `SAMPLE_UUID_HEADER` is appended.
+    Returns the number of sample rows updated.
+    """
+    src = Path(src_path)
+    dest = Path(dest_path)
+    by_sheet_row: Dict[int, str] = {}
+    bg_by_sheet_row: Dict[int, str] = {}
+    for sample in samples:
+        if sample.source_row is not None and sample.sample_uuid:
+            sheet_row = sample.source_row + 2
+            by_sheet_row[sheet_row] = sample.sample_uuid
+            if sample.background_uuid:
+                bg_by_sheet_row[sheet_row] = sample.background_uuid
+    if not by_sheet_row:
+        return 0
+    suffix = src.suffix.lower()
+    if suffix == ".csv":
+        _write_csv_uuids(src, dest, by_sheet_row, header_name, bg_by_sheet_row, bg_header_name)
+    elif suffix in (".xlsx", ".xlsm"):
+        _write_xlsx_uuids(src, dest, by_sheet_row, header_name, bg_by_sheet_row, bg_header_name)
+    else:
+        raise ValueError(f"unsupported spreadsheet format: {src.suffix!r}")
+    return len(by_sheet_row)
+
+
+def _find_header_index(raw_headers: List[str], header_name: Optional[str]) -> Optional[int]:
+    if not header_name:
+        return None
+    unique = _unique_headers(raw_headers)
+    try:
+        return unique.index(header_name)
+    except ValueError:
+        return None
+
+
+def _write_csv_uuids(
+    src: Path,
+    dest: Path,
+    by_sheet_row: Dict[int, str],
+    header_name: Optional[str],
+    bg_by_sheet_row: Optional[Dict[int, str]] = None,
+    bg_header_name: Optional[str] = None,
+) -> None:
+    with src.open(newline="", encoding="utf-8-sig") as f:
+        rows = [list(r) for r in csv.reader(f)]
+    if not rows:
+        return
+    width = max((max((i + 1 for i, v in enumerate(r) if str(v).strip()), default=0) for r in rows), default=0)
+    raw_headers = [str(v) for v in (rows[0] + [""] * width)[:width]]
+
+    def ensure_column(name: Optional[str], default_name: str) -> int:
+        nonlocal width, raw_headers
+        idx = _find_header_index(raw_headers, name)
+        if idx is None:
+            idx = width
+            width += 1
+            raw_headers.append(default_name)
+            while len(rows[0]) <= idx:
+                rows[0].append("")
+            rows[0][idx] = default_name
+        return idx
+
+    col_idx = ensure_column(header_name, SAMPLE_UUID_HEADER)
+    for sheet_row, sample_uuid in by_sheet_row.items():
+        row_idx = sheet_row - 1
+        if 0 <= row_idx < len(rows):
+            while len(rows[row_idx]) <= col_idx:
+                rows[row_idx].append("")
+            rows[row_idx][col_idx] = sample_uuid
+
+    if bg_by_sheet_row:
+        bg_col_idx = ensure_column(bg_header_name, BACKGROUND_UUID_HEADER)
+        for sheet_row, bg_uuid in bg_by_sheet_row.items():
+            row_idx = sheet_row - 1
+            if 0 <= row_idx < len(rows):
+                while len(rows[row_idx]) <= bg_col_idx:
+                    rows[row_idx].append("")
+                rows[row_idx][bg_col_idx] = bg_uuid
+
+    with dest.open("w", newline="", encoding="utf-8") as f:
+        csv.writer(f).writerows(rows)
+
+
+def _write_xlsx_uuids(
+    src: Path,
+    dest: Path,
+    by_sheet_row: Dict[int, str],
+    header_name: Optional[str],
+    bg_by_sheet_row: Optional[Dict[int, str]] = None,
+    bg_header_name: Optional[str] = None,
+) -> None:
+    import openpyxl
+
+    workbook = openpyxl.load_workbook(src)
+    sheet = workbook.active
+    first_row = [
+        _cell_text(sheet.cell(row=1, column=c).value)
+        for c in range(1, sheet.max_column + 1)
+    ]
+    width = max((i + 1 for i, v in enumerate(first_row) if v.strip()), default=0)
+    raw_headers = first_row[:width]
+
+    def ensure_column(name: Optional[str], default_name: str) -> int:
+        nonlocal width, raw_headers
+        idx_0 = _find_header_index(raw_headers, name)
+        if idx_0 is None:
+            width += 1
+            raw_headers.append(default_name)
+            sheet.cell(row=1, column=width, value=default_name)
+            return width
+        return idx_0 + 1
+
+    col_num = ensure_column(header_name, SAMPLE_UUID_HEADER)
+    for sheet_row, sample_uuid in by_sheet_row.items():
+        sheet.cell(row=sheet_row, column=col_num, value=sample_uuid)
+
+    if bg_by_sheet_row:
+        bg_col_num = ensure_column(bg_header_name, BACKGROUND_UUID_HEADER)
+        for sheet_row, bg_uuid in bg_by_sheet_row.items():
+            sheet.cell(row=sheet_row, column=bg_col_num, value=bg_uuid)
+
+    workbook.save(dest)
+    workbook.close()
 
 
 def summarize(samples: List[Sample]) -> str:

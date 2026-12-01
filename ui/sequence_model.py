@@ -25,15 +25,16 @@ from typing import Dict, Iterable, Iterator, List, Optional, Tuple
 from PySide6.QtCore import QAbstractItemModel, QByteArray, QMimeData, QModelIndex, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont
 
-from ..blocktree import temperature_in_effect
+from ..blocktree import assign_meas_ids, temperature_in_effect
 from ..models import Block, Duration, InstrumentSetupBlock, LoopBlock, SampleBlock, SampleEnvironmentBlock, Sequence, WaitBlock
+from ..scriptgen import run_title
 from .formatting import DONE_COLOUR, format_duration, format_number, format_setpoints, format_temperature
 
 BLOCK_MIME = "application/x-sans-sequencer-block-ids"
 SAMPLE_MIME = "application/x-sans-sequencer-sample-ids"
 
-COL_STEP, COL_TYPE, COL_POSITION, COL_TEMP, COL_DURATION, COL_STATUS = range(6)
-HEADERS = ["Step", "Type", "Rack / pos", "Temp (\u00b0C)", "Duration", "Status"]
+COL_STEP, COL_TYPE, COL_POSITION, COL_TEMP, COL_DURATION, COL_SAMPLE_ID, COL_MEAS_ID, COL_BG_UUID, COL_STATUS = range(9)
+HEADERS = ["Step", "Type", "Rack / pos", "Temp (\u00b0C)", "Duration", "Sample ID", "Meas ID", "Background ID", "Status"]
 
 _CURRENT_BG = QColor("#ffd966")
 _CURRENT_LOOP_BG = QColor("#fff2cc")
@@ -98,6 +99,7 @@ class SequenceTreeModel(QAbstractItemModel):
         self._current_loops.clear()
         self._rebuild_parents()
         self._temperatures = temperature_in_effect(sequence.blocks, sequence.samples)
+        assign_meas_ids(sequence.blocks, sequence.samples)
         self.endResetModel()
 
     def set_locked(self, locked: bool) -> None:
@@ -278,7 +280,8 @@ class SequenceTreeModel(QAbstractItemModel):
         if role == Qt.DisplayRole:
             if col == COL_STEP:
                 eq = f", equilibrate {format_duration(block.equilibration)}" if block.equilibration else ""
-                return f"Temperature: {format_setpoints(block.setpoints)}{eq}"
+                reuse = " [reuse MEAS:ID]" if not block.new_meas_id else ""
+                return f"Temperature: {format_setpoints(block.setpoints)}{eq}{reuse}"
             if col == COL_TYPE:
                 return "ENV"
             if col == COL_POSITION:
@@ -288,10 +291,15 @@ class SequenceTreeModel(QAbstractItemModel):
             if col == COL_DURATION:
                 return format_duration(block.equilibration) if block.equilibration else ""
         if role == Qt.ToolTipRole:
+            meas_note = (
+                "Returning to a previous temperature (e.g. on cooling) allocates a new MEAS:ID."
+                if block.new_meas_id
+                else "Returning to a previous temperature reuses the earlier MEAS:ID for that temperature."
+            )
             return (
                 "Sample environment: sets the temperature of the listed racks (other racks keep their "
                 "setpoint) for every following step until the next Temperature step, then waits the "
-                "equilibration time.\nDouble-click to edit."
+                f"equilibration time.\n{meas_note}\nDouble-click to edit."
             )
         state = self._run_state_data(block, col, role)
         if state is not None:
@@ -411,7 +419,7 @@ class SequenceTreeModel(QAbstractItemModel):
             if sample is None:
                 return "<missing sample>" if col == COL_STEP else None
             if col == COL_STEP:
-                return sample.name
+                return run_title(sample)
             if col == COL_TYPE:
                 return sample.run_type.value
             if col == COL_POSITION:
@@ -420,6 +428,12 @@ class SequenceTreeModel(QAbstractItemModel):
                 return format_temperature(temperature)
             if col == COL_DURATION:
                 return format_duration(sample.duration)
+            if col == COL_SAMPLE_ID:
+                return sample.sample_uuid
+            if col == COL_MEAS_ID:
+                return block.meas_id
+            if col == COL_BG_UUID:
+                return sample.background_uuid
             if col == COL_STATUS:
                 if is_current:
                     return "running\u2026"
@@ -428,11 +442,15 @@ class SequenceTreeModel(QAbstractItemModel):
         if role == Qt.ToolTipRole and sample is not None:
             done_note = "\nMarked DONE: enough data collected here, this step will be skipped." if block.done else ""
             return (
-                f"{sample.name}\n{sample.run_type.value} at rack {sample.rack}, position {sample.rack_position}\n"
+                f"{run_title(sample)}\n{sample.run_type.value} at rack {sample.rack}, position {sample.rack_position}\n"
                 f"Rack {sample.rack} temperature in effect: {format_temperature(temperature)} \u00b0C "
                 f"(set by the Temperature step above)\n"
                 f"Duration: {format_duration(sample.duration)}, thickness "
-                f"{format_number(sample.thickness) + ' mm' if sample.thickness is not None else 'default (Instrument setup)'}"
+                f"{format_number(sample.thickness) + ' mm' if sample.thickness is not None else 'default (Instrument setup)'}\n"
+                f"Background: {sample.background or '<none>'}\n"
+                f"Sample ID (ID): {sample.sample_uuid}\n"
+                f"Measurement ID (MEAS:ID): {block.meas_id}\n"
+                f"Background ID (MEAS:SUBID): {sample.background_uuid or '<none>'}"
                 f"{done_note}\n"
                 "Tick the box once enough data has been collected for this step. Only this step is "
                 "skipped; other steps measuring the same sample (e.g. at another temperature) still run."
@@ -599,8 +617,9 @@ class SequenceTreeModel(QAbstractItemModel):
         equilibration: Optional[Duration] = None,
         target: Optional[LoopBlock] = None,
         row: Optional[int] = None,
+        new_meas_id: bool = True,
     ) -> Optional[SampleEnvironmentBlock]:
-        block = SampleEnvironmentBlock(setpoints, equilibration)
+        block = SampleEnvironmentBlock(setpoints, equilibration, new_meas_id=new_meas_id)
         return block if self.insert_blocks([block], target, row) else None
 
     def add_wait(
@@ -709,6 +728,7 @@ class SequenceTreeModel(QAbstractItemModel):
             b.id = str(uuid.uuid4())
             if isinstance(b, SampleBlock):
                 b.done = False  # a duplicated step starts fresh
+                b.meas_id = ""  # recomputed for its new position/conditions
             if isinstance(b, LoopBlock):
                 for child in b.children:
                     reassign(child)
@@ -782,6 +802,7 @@ class SequenceTreeModel(QAbstractItemModel):
 
     def _emit_all_changed(self) -> None:
         self._temperatures = temperature_in_effect(self._sequence.blocks, self._sequence.samples)
+        assign_meas_ids(self._sequence.blocks, self._sequence.samples)
 
         def walk(parent_index: QModelIndex) -> None:
             rows = self.rowCount(parent_index)

@@ -18,7 +18,7 @@ from PySide6.QtWidgets import (
 from ..models import DEFAULT_RACKS, Duration, DurationUnit, RunType, Sample
 from .delegates import ComboDelegate
 from .formatting import UNIT_LABELS
-from .samples_model import COL_NAME, COL_RACK, COL_TYPE, COL_UNIT, SORT_ROLE, SamplesTableModel
+from .samples_model import COL_BG_UUID, COL_NAME, COL_RACK, COL_SAMPLE_ID, COL_TYPE, COL_UNIT, SORT_ROLE, SamplesTableModel
 
 
 class SamplesSortProxy(QSortFilterProxyModel):
@@ -70,6 +70,12 @@ class SamplesPanel(QWidget):
         header = self.view.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.ResizeToContents)
         header.setSectionResizeMode(COL_NAME, QHeaderView.Stretch)
+        header.setSectionResizeMode(COL_SAMPLE_ID, QHeaderView.Interactive)
+        header.resizeSection(COL_SAMPLE_ID, 150)
+        header.setSectionResizeMode(COL_BG_UUID, QHeaderView.Interactive)
+        header.resizeSection(COL_BG_UUID, 150)
+        self.view.setColumnHidden(COL_SAMPLE_ID, True)
+        self.view.setColumnHidden(COL_BG_UUID, True)
         self.view.setItemDelegateForColumn(COL_UNIT, ComboDelegate(list(UNIT_LABELS.values()), self.view))
         self.view.setItemDelegateForColumn(COL_TYPE, ComboDelegate([t.value for t in RunType], self.view))
         self.view.setItemDelegateForColumn(COL_RACK, ComboDelegate(self._racks, self.view))
@@ -123,6 +129,10 @@ class SamplesPanel(QWidget):
     def reset_sort(self) -> None:
         self.proxy.sort(-1)
         self.view.horizontalHeader().setSortIndicatorShown(False)
+
+    def set_ids_visible(self, visible: bool) -> None:
+        self.view.setColumnHidden(COL_SAMPLE_ID, not visible)
+        self.view.setColumnHidden(COL_BG_UUID, not visible)
 
     def set_locked(self, locked: bool, import_locked: bool | None = None) -> None:
         """Lock pool edits (the Done checkbox always stays usable).

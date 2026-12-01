@@ -272,22 +272,37 @@ class GenieDriver(InstrumentDriver):
 
     # ---------------------------------------------------------------- runs
 
-    def run_sans(self, rack, position, duration, title, thickness, should_abort) -> None:
-        self._count(RunType.SANS, rack, position, duration, title, thickness, should_abort)
+    def run_sans(self, rack, position, duration, title, thickness, sample_uuid="", meas_id="",
+                 background_uuid="", should_abort=lambda: False) -> None:
+        self._count(RunType.SANS, rack, position, duration, title, thickness, sample_uuid, meas_id,
+                    background_uuid, should_abort)
 
-    def run_trans(self, rack, position, duration, title, thickness, should_abort) -> None:
-        self._count(RunType.TRANS, rack, position, duration, title, thickness, should_abort)
+    def run_trans(self, rack, position, duration, title, thickness, sample_uuid="", meas_id="",
+                  background_uuid="", should_abort=lambda: False) -> None:
+        self._count(RunType.TRANS, rack, position, duration, title, thickness, sample_uuid, meas_id,
+                    background_uuid, should_abort)
 
-    def run_sans_trans(self, rack, position, duration, title, thickness, should_abort) -> None:
+    def run_sans_trans(self, rack, position, duration, title, thickness, sample_uuid="", meas_id="",
+                       background_uuid="", should_abort=lambda: False) -> None:
         """SANS + transmission in one run via the beamstop transmission monitor."""
-        self._count(RunType.SANS_TRANS, rack, position, duration, title, thickness, should_abort)
+        self._count(RunType.SANS_TRANS, rack, position, duration, title, thickness, sample_uuid, meas_id,
+                    background_uuid, should_abort)
 
     def _count(self, run_type: RunType, rack: str, position: str, duration: Duration, title: str,
-               thickness: Optional[float], should_abort: ShouldAbort) -> None:
+               thickness: Optional[float], sample_uuid: str, meas_id: str, background_uuid: str,
+               should_abort: ShouldAbort) -> None:
         target = position_name(self.setup, rack, position)
         if self.check_positions([target]):
             raise GenieDriverError(f"{target!r} (rack {rack} position {position}) is not a sample-changer position")
         title = full_title(title, self._setpoints.get(rack))
+        if sample_uuid:
+            self.log(f"change_sample_par('ID', {str(sample_uuid)!r})")
+            self.g.change_sample_par("ID", str(sample_uuid))
+        if meas_id:
+            self.log(f"change_sample_par('MEAS:ID', {str(meas_id)!r})")
+            self.g.change_sample_par("MEAS:ID", str(meas_id))
+        self.log(f"change_sample_par('MEAS:SUBID', {str(background_uuid or '')!r})")
+        self.g.change_sample_par("MEAS:SUBID", str(background_uuid or ""))
         function, kwargs = measure_call(
             run_type, title, target, None, thickness, self.settings,
             self.setup.run_mode_blocks.get(run_type.value),

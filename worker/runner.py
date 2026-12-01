@@ -51,6 +51,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .. import recovery
+from ..blocktree import assign_meas_ids
 from ..drivers.factory import get_driver
 from ..models import Block, InstrumentSetupBlock, LoopBlock, SampleBlock, SampleEnvironmentBlock, Sequence, WaitBlock
 from ..recovery import StartPoint
@@ -106,6 +107,7 @@ class _RunState:
     loop_stack: List[Tuple[str, int]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
+        assign_meas_ids(self.sequence.blocks, self.sequence.samples)
         self.reindex()
 
     def reindex(self) -> None:
@@ -361,6 +363,7 @@ def _apply_control(control, state: _RunState, event_queue, checkpoint: Optional[
         event_queue.put(LogMessage("Start point changed: the run continues from the chosen step on resume"))
     elif isinstance(control, UpdateSequence):
         state.sequence = control.sequence
+        assign_meas_ids(state.sequence.blocks, state.sequence.samples)
         state.reindex()
         # A loop being skipped may have been deleted; forget the target then.
         if state.skip_loop_target is not None and state.skip_loop_target not in state.blocks_by_id:

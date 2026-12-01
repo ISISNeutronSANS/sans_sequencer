@@ -14,13 +14,22 @@ Schema history (older files are upgraded on load):
       default thickness, extra commands) replaces the setup's DAE settings,
       and samples may have a thickness. Older files get a default
       Instrument setup step at the top; their DAE settings are dropped.
+  v6  samples carry a persistent physical-sample UUID (`sample_uuid`, written
+      to ISIS sample_pars["ID"]), SampleBlocks carry a condition-based
+      `meas_id` (written to ISIS sample_pars["MEAS:ID"]), and
+      SampleEnvironmentBlocks carry `new_meas_id` (default True: returning to
+      a previous temperature allocates a new MEAS:ID).
+  v7  samples may specify a `background` title (used in `{name}_{background}`
+      run titles) and `background_uuid` (written to ISIS sample_pars["MEAS:SUBID"]).
 """
 from __future__ import annotations
 
 import json
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .blocktree import assign_meas_ids
 from .instruments.base import default_setup_block, load_profile
 from .models import (
     DEFAULT_RACKS,
@@ -40,8 +49,8 @@ from .models import (
     rack_names,
 )
 
-SCHEMA_VERSION = 5
-_READABLE_VERSIONS = (1, 2, 3, 4, 5)
+SCHEMA_VERSION = 7
+_READABLE_VERSIONS = (1, 2, 3, 4, 5, 6, 7)
 FILE_FILTER = "SANS sequence (*.sansseq.json);;JSON (*.json)"
 
 
@@ -69,8 +78,9 @@ def sequence_from_dict(data: Dict[str, Any]) -> Sequence:
     sequence = Sequence(setup=setup, schema_version=SCHEMA_VERSION)
     legacy_temperatures: Dict[str, Optional[float]] = {}
     legacy_done: set = set()
+    legacy_sample_uuids: Dict[tuple, str] = {}
     for sample_data in data.get("samples", []):
-        sample = _sample_from_dict(sample_data)
+        sample = _sample_from_dict(sample_data, legacy_sample_uuids)
         legacy_temperatures[sample.id] = sample_data.get("temperature")
         if sample_data.get("done"):
             legacy_done.add(sample.id)
@@ -84,6 +94,7 @@ def sequence_from_dict(data: Dict[str, Any]) -> Sequence:
         _mark_done(sequence.blocks, legacy_done)
     if version < 5 and not any(isinstance(b, InstrumentSetupBlock) for b in sequence.blocks):
         sequence.blocks.insert(0, default_setup_block(setup.instrument_name))
+    assign_meas_ids(sequence.blocks, sequence.samples)
     return sequence
 
 
@@ -157,6 +168,9 @@ def load_sequence(path: str | Path) -> Sequence:
 def _sample_to_dict(sample: Sample) -> Dict[str, Any]:
     return {
         "id": sample.id,
+        "sample_uuid": sample.sample_uuid,
+        "background": sample.background,
+        "background_uuid": sample.background_uuid,
         "name": sample.name,
         "rack": sample.rack,
         "rack_position": sample.rack_position,
@@ -168,11 +182,24 @@ def _sample_to_dict(sample: Sample) -> Dict[str, Any]:
     }
 
 
-def _sample_from_dict(data: Dict[str, Any]) -> Sample:
+def _sample_from_dict(data: Dict[str, Any], legacy_sample_uuids: Optional[Dict[tuple, str]] = None) -> Sample:
+    rack = normalize_rack(data.get("rack") or DEFAULT_RACKS[0])
+    sample_uuid = str(data.get("sample_uuid") or "").strip()
+    if not sample_uuid:
+        # Pre-v6 files: pair TRANS/SANS entries from the same physical sample
+        source_row = data.get("source_row")
+        key = ("row", source_row) if source_row is not None else ("slot", rack, str(data["rack_position"]))
+        if legacy_sample_uuids is not None:
+            sample_uuid = legacy_sample_uuids.setdefault(key, str(uuid.uuid4()))
+        else:
+            sample_uuid = str(uuid.uuid4())
     return Sample(
         id=data["id"],
+        sample_uuid=sample_uuid,
+        background=str(data.get("background") or ""),
+        background_uuid=str(data.get("background_uuid") or ""),
         name=data["name"],
-        rack=normalize_rack(data.get("rack") or DEFAULT_RACKS[0]),
+        rack=rack,
         rack_position=data["rack_position"],
         thickness=None if data.get("thickness") is None else float(data["thickness"]),
         duration=_duration_from_dict(data["duration"]),
@@ -184,7 +211,13 @@ def _sample_from_dict(data: Dict[str, Any]) -> Sample:
 
 def _block_to_dict(block: Block) -> Dict[str, Any]:
     if isinstance(block, SampleBlock):
-        return {"type": "sample", "id": block.id, "sample_id": block.sample_id, "done": block.done}
+        return {
+            "type": "sample",
+            "id": block.id,
+            "sample_id": block.sample_id,
+            "done": block.done,
+            "meas_id": block.meas_id,
+        }
     if isinstance(block, LoopBlock):
         return {
             "type": "loop",
@@ -198,6 +231,7 @@ def _block_to_dict(block: Block) -> Dict[str, Any]:
             "id": block.id,
             "setpoints": dict(block.setpoints),
             "equilibration": _duration_to_dict(block.equilibration),
+            "new_meas_id": block.new_meas_id,
         }
     if isinstance(block, WaitBlock):
         return {"type": "wait", "id": block.id, "duration": _duration_to_dict(block.duration)}
@@ -219,7 +253,11 @@ def _block_from_dict(data: Dict[str, Any], sequence: Sequence, racks: List[str])
     if kind == "sample":
         if data["sample_id"] not in sequence.samples:
             raise ValueError(f"block {data.get('id')!r} references unknown sample {data['sample_id']!r}")
-        block: Block = SampleBlock(data["sample_id"], done=bool(data.get("done", False)))
+        block: Block = SampleBlock(
+            data["sample_id"],
+            done=bool(data.get("done", False)),
+            meas_id=str(data.get("meas_id") or ""),
+        )
     elif kind == "loop":
         children: List[Block] = [_block_from_dict(c, sequence, racks) for c in data.get("children", [])]
         block = LoopBlock(children=children, repeat_count=int(data["repeat_count"]))
@@ -228,7 +266,11 @@ def _block_from_dict(data: Dict[str, Any], sequence: Sequence, racks: List[str])
             setpoints = {normalize_rack(k): float(v) for k, v in data["setpoints"].items()}
         else:  # v2: one temperature for the whole sample environment -> every rack
             setpoints = {rack: float(data["temperature"]) for rack in racks}
-        block = SampleEnvironmentBlock(setpoints, _duration_from_dict(data.get("equilibration")))
+        block = SampleEnvironmentBlock(
+            setpoints,
+            _duration_from_dict(data.get("equilibration")),
+            new_meas_id=bool(data.get("new_meas_id", True)),
+        )
     elif kind == "wait":
         block = WaitBlock(_duration_from_dict(data["duration"]))
     elif kind == "instrument_setup":

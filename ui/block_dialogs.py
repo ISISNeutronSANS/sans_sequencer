@@ -68,6 +68,7 @@ class EnvironmentDialog(QDialog):
         equilibration: Optional[Duration] = Duration(5, DurationUnit.MINUTES),
         temperature_range: Optional[Tuple[float, float]] = None,
         title: str = "Temperature",
+        new_meas_id: bool = True,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle(title)
@@ -99,6 +100,14 @@ class EnvironmentDialog(QDialog):
         self.equilibration = _DurationEditor(equilibration, allow_zero=True)
         form = QFormLayout()
         form.addRow("Equilibration time", self.equilibration)
+        self.new_meas_id_check = QCheckBox(
+            "Allocate new MEAS:ID if returning to a previous temperature (e.g. on cooling)"
+        )
+        self.new_meas_id_check.setChecked(bool(new_meas_id))
+        self.new_meas_id_check.setToolTip(
+            "Checked (default): changing to a previously visited temperature allocates a new MEAS:ID.\n"
+            "Unchecked: forces reuse of the MEAS:ID from the earlier visit to the same temperature."
+        )
         note = QLabel(
             "Each rack has its own temperature control. Tick the racks whose setpoint this step changes; "
             "unticked racks keep their current setpoint. Samples are measured at the setpoint of the rack "
@@ -113,6 +122,7 @@ class EnvironmentDialog(QDialog):
         layout = QVBoxLayout(self)
         layout.addLayout(grid)
         layout.addLayout(form)
+        layout.addWidget(self.new_meas_id_check)
         layout.addWidget(note)
         layout.addWidget(self._buttons)
         self._update_ok()
@@ -123,6 +133,9 @@ class EnvironmentDialog(QDialog):
     def values(self) -> Tuple[Dict[str, float], Optional[Duration]]:
         setpoints = {rack: spin.value() for rack, (check, spin) in self._rows.items() if check.isChecked()}
         return setpoints, self.equilibration.duration()
+
+    def new_meas_id(self) -> bool:
+        return self.new_meas_id_check.isChecked()
 
 
 class WaitDialog(QDialog):

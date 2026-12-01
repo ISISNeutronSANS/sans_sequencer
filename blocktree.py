@@ -8,7 +8,8 @@ turn a leaf block into driver calls via scriptgen.block_to_calls.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, Iterator, List, Optional, Tuple, Union
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
+import uuid
 
 from .models import LEAF_BLOCK_TYPES, Block, InstrumentSetupBlock, LoopBlock, Sample, SampleBlock, SampleEnvironmentBlock, WaitBlock
 
@@ -69,4 +70,74 @@ def temperature_in_effect(blocks: List[Block], samples: Dict[str, Sample]) -> Di
         elif isinstance(block, SampleBlock):
             sample = samples.get(block.sample_id)
             result[block.id] = current.get(sample.rack) if sample is not None else None
+    return result
+
+
+def _setup_signature(block: InstrumentSetupBlock) -> Tuple[Any, ...]:
+    """Condition-defining instrument setup fields (optical/geometry/commands)."""
+    height = block.width if block.is_disc else block.height
+    return (block.aperture, block.geometry, block.width, height, tuple(block.commands))
+
+
+def assign_meas_ids(blocks: List[Block], samples: Dict[str, Sample]) -> Dict[str, str]:
+    """Assign (and keep stable) a MEAS:ID UUID for every SampleBlock in `blocks`.
+
+    Two steps receive the same MEAS:ID when they measure the same physical
+    sample (`sample.sample_uuid`) under the same conditions:
+      * the same rack temperature setpoint and thermal segment (by default,
+        returning to a previous temperature -- e.g. on cooling -- starts a new
+        segment unless the Temperature step has `new_meas_id=False`);
+      * the same active Instrument setup (aperture, geometry/size, extra commands).
+
+    TRANS and SANS runs of the same physical sample under the same conditions,
+    as well as repeated loop iterations, therefore share a MEAS:ID.
+    Existing `block.meas_id` values are preserved whenever the condition matches
+    so IDs stay stable across edits and save/load.
+    """
+    current_temp: Dict[str, float] = {}
+    current_epoch: Dict[str, int] = {}
+    first_epoch_for_temp: Dict[Tuple[str, float], int] = {}
+    next_epoch = 1
+    setup_sig: Tuple[Any, ...] = ()
+    condition_to_meas_id: Dict[Tuple[Any, ...], str] = {}
+    used_meas_ids: set[str] = set()
+    result: Dict[str, str] = {}
+
+    for block in iter_blocks(blocks):
+        if isinstance(block, InstrumentSetupBlock):
+            setup_sig = _setup_signature(block)
+        elif isinstance(block, SampleEnvironmentBlock):
+            for rack, value in block.setpoints.items():
+                prev = current_temp.get(rack)
+                if prev != value:
+                    current_temp[rack] = value
+                    if block.new_meas_id or (rack, value) not in first_epoch_for_temp:
+                        epoch = next_epoch
+                        next_epoch += 1
+                        current_epoch[rack] = epoch
+                        first_epoch_for_temp.setdefault((rack, value), epoch)
+                    else:
+                        current_epoch[rack] = first_epoch_for_temp[(rack, value)]
+                else:
+                    first_epoch_for_temp.setdefault((rack, value), current_epoch.get(rack, 0))
+        elif isinstance(block, SampleBlock):
+            sample = samples.get(block.sample_id)
+            if sample is None:
+                continue
+            temp = current_temp.get(sample.rack)
+            epoch = current_epoch.get(sample.rack, 0)
+            key = (sample.sample_uuid, temp, epoch, setup_sig)
+            if key in condition_to_meas_id:
+                meas_id = condition_to_meas_id[key]
+            elif block.meas_id and block.meas_id not in used_meas_ids:
+                meas_id = block.meas_id
+                condition_to_meas_id[key] = meas_id
+                used_meas_ids.add(meas_id)
+            else:
+                meas_id = str(uuid.uuid4())
+                condition_to_meas_id[key] = meas_id
+                used_meas_ids.add(meas_id)
+            block.meas_id = meas_id
+            result[block.id] = meas_id
+
     return result

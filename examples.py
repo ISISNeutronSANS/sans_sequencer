@@ -7,6 +7,9 @@ first Temperature step sets both racks, the second only heats rack B.
 """
 from __future__ import annotations
 
+import uuid
+
+from .blocktree import assign_meas_ids
 from .instruments.base import default_setup, default_setup_block
 from .models import (
     Duration,
@@ -27,13 +30,16 @@ def build_example_sequence() -> Sequence:
     # position "CT" (top row), rack B slot A is "AB" (bottom row).
     # Each physical sample has a TRANS and a SANS run at the same slot, as the
     # spreadsheet import produces them.
+    empty_cell_uuid = str(uuid.uuid4())
+    sample_a_uuid = str(uuid.uuid4())
+    sample_b_uuid = str(uuid.uuid4())
     samples = [
-        Sample("Empty cell", "A", Duration(2, DurationUnit.MINUTES), RunType.TRANS, rack="T"),
-        Sample("Water", "B", Duration(5, DurationUnit.MINUTES), RunType.SANS, rack="T"),
-        Sample("Sample A", "C", Duration(10, DurationUnit.UAMPS), RunType.SANS, rack="T"),
-        Sample("Sample A", "C", Duration(60, DurationUnit.SECONDS), RunType.TRANS, rack="T"),
-        Sample("Sample B", "A", Duration(10, DurationUnit.UAMPS), RunType.SANS, rack="B", thickness=2.0),
-        Sample("Sample B", "A", Duration(60, DurationUnit.SECONDS), RunType.TRANS, rack="B", thickness=2.0),
+        Sample("Empty cell", "A", Duration(2, DurationUnit.MINUTES), RunType.TRANS, rack="T", sample_uuid=empty_cell_uuid),
+        Sample("Water", "B", Duration(5, DurationUnit.MINUTES), RunType.SANS, rack="T", background="Empty cell", background_uuid=empty_cell_uuid),
+        Sample("Sample A", "C", Duration(10, DurationUnit.UAMPS), RunType.SANS, rack="T", sample_uuid=sample_a_uuid, background="Empty cell", background_uuid=empty_cell_uuid),
+        Sample("Sample A", "C", Duration(60, DurationUnit.SECONDS), RunType.TRANS, rack="T", sample_uuid=sample_a_uuid, background="Empty cell", background_uuid=empty_cell_uuid),
+        Sample("Sample B", "A", Duration(10, DurationUnit.UAMPS), RunType.SANS, rack="B", thickness=2.0, sample_uuid=sample_b_uuid, background="Empty cell", background_uuid=empty_cell_uuid),
+        Sample("Sample B", "A", Duration(60, DurationUnit.SECONDS), RunType.TRANS, rack="B", thickness=2.0, sample_uuid=sample_b_uuid, background="Empty cell", background_uuid=empty_cell_uuid),
     ]
     for s in samples:
         seq.add_sample(s)
@@ -54,4 +60,5 @@ def build_example_sequence() -> Sequence:
         WaitBlock(Duration(2, DurationUnit.MINUTES)),
         LoopBlock(children=measure_ab(), repeat_count=2),
     ]
+    assign_meas_ids(seq.blocks, seq.samples)
     return seq

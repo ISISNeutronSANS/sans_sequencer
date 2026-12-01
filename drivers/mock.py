@@ -72,19 +72,33 @@ class MockDriver(InstrumentDriver):
         self.setpoints[rack] = value
         self.log(f"would call cset({temperature_block_for(self.setup, rack)!r}, {value!r})  # rack {rack}")
 
-    def run_sans(self, rack, position, duration, title, thickness, should_abort) -> None:
-        self._run(RunType.SANS, rack, position, duration, title, thickness, should_abort)
+    def run_sans(self, rack, position, duration, title, thickness, sample_uuid="", meas_id="",
+                 background_uuid="", should_abort=lambda: False) -> None:
+        self._run(RunType.SANS, rack, position, duration, title, thickness, sample_uuid, meas_id,
+                  background_uuid, should_abort)
 
-    def run_trans(self, rack, position, duration, title, thickness, should_abort) -> None:
-        self._run(RunType.TRANS, rack, position, duration, title, thickness, should_abort)
+    def run_trans(self, rack, position, duration, title, thickness, sample_uuid="", meas_id="",
+                  background_uuid="", should_abort=lambda: False) -> None:
+        self._run(RunType.TRANS, rack, position, duration, title, thickness, sample_uuid, meas_id,
+                  background_uuid, should_abort)
 
-    def run_sans_trans(self, rack, position, duration, title, thickness, should_abort) -> None:
-        self._run(RunType.SANS_TRANS, rack, position, duration, title, thickness, should_abort)
+    def run_sans_trans(self, rack, position, duration, title, thickness, sample_uuid="", meas_id="",
+                       background_uuid="", should_abort=lambda: False) -> None:
+        self._run(RunType.SANS_TRANS, rack, position, duration, title, thickness, sample_uuid, meas_id,
+                  background_uuid, should_abort)
 
     def _run(self, run_type: RunType, rack: str, position: str, duration: Duration, title: str,
-             thickness: Optional[float], should_abort: ShouldAbort) -> None:
-        self.call_trace.append((f"run_{run_type.name.lower()}", (rack, position, duration, title, thickness)))
+             thickness: Optional[float], sample_uuid: str, meas_id: str, background_uuid: str,
+             should_abort: ShouldAbort) -> None:
+        self.call_trace.append(
+            (f"run_{run_type.name.lower()}", (rack, position, duration, title, thickness, sample_uuid, meas_id, background_uuid))
+        )
         title = full_title(title, self.setpoints.get(rack))
+        if sample_uuid:
+            self.log(f"would call change_sample_par('ID', {str(sample_uuid)!r})")
+        if meas_id:
+            self.log(f"would call change_sample_par('MEAS:ID', {str(meas_id)!r})")
+        self.log(f"would call change_sample_par('MEAS:SUBID', {str(background_uuid or '')!r})")
         function, kwargs = measure_call(
             run_type, title, position_name(self.setup, rack, position), duration, thickness,
             self.settings or default_setup_block(self.setup.instrument_name).settings(),

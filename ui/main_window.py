@@ -197,6 +197,14 @@ class MainWindow(QMainWindow):
         self.banner_action.setChecked(self._settings.value("show_banner", True, type=bool))
         self.status_banner.setVisible(self.banner_action.isChecked())
 
+        self.ids_action = act(view_menu, "Sample && measurement &IDs", self._toggle_ids)
+        self.ids_action.setCheckable(True)
+        self.ids_action.setToolTip("Show or hide the Sample ID (ID) and Measurement ID (MEAS:ID) columns")
+        self.ids_action.setChecked(self._settings.value("show_ids", False, type=bool))
+        self._apply_ids_visible(self.ids_action.isChecked())
+        self.editor.toolbar.addSeparator()
+        self.editor.toolbar.addAction(self.ids_action)
+
         help_menu = self.menuBar().addMenu("&Help")
         act(help_menu, "&About", self._about)
 
@@ -425,7 +433,10 @@ class MainWindow(QMainWindow):
             self.samples_model.set_sequence(self.sequence)
         self.samples_model.add_samples(wizard.samples)
         self.samples_model.refresh_usage()
-        self.statusBar().showMessage(f"Imported {len(wizard.samples)} samples from {Path(wizard.path).name}", 6000)
+        saved_note = f" (Sample IDs saved to {Path(wizard.saved_uuids_path).name})" if wizard.saved_uuids_path else ""
+        self.statusBar().showMessage(
+            f"Imported {len(wizard.samples)} runs from {Path(wizard.path).name}{saved_note}", 6000
+        )
 
     def remove_samples(self, sample_ids: list) -> None:
         if not sample_ids:
@@ -657,6 +668,14 @@ class MainWindow(QMainWindow):
     def _toggle_banner(self, checked: bool) -> None:
         self.status_banner.setVisible(checked)
         self._settings.setValue("show_banner", checked)
+
+    def _toggle_ids(self, checked: bool) -> None:
+        self._apply_ids_visible(checked)
+        self._settings.setValue("show_ids", checked)
+
+    def _apply_ids_visible(self, visible: bool) -> None:
+        self.samples_panel.set_ids_visible(visible)
+        self.editor.set_ids_visible(visible)
 
     def _temperature_range(self):
         profile = self.setup_panel.profile

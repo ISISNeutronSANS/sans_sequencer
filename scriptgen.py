@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-from .blocktree import Step, iter_steps
+from .blocktree import Step, assign_meas_ids, iter_steps
 from .instruments.base import default_setup_block, load_profile
 from .models import (
     Block,
@@ -57,7 +57,16 @@ def block_to_calls(block: Block, samples: Dict[str, Sample]) -> List[DriverCallS
         sample = samples[block.sample_id]
         return [DriverCallSpec(
             method=_RUN_METHOD[sample.run_type],
-            args=(sample.rack, sample.rack_position, sample.duration, run_title(sample), sample.thickness),
+            args=(
+                sample.rack,
+                sample.rack_position,
+                sample.duration,
+                run_title(sample),
+                sample.thickness,
+                sample.sample_uuid,
+                block.meas_id,
+                sample.background_uuid,
+            ),
         )]
     if isinstance(block, SampleEnvironmentBlock):
         calls = [
@@ -75,9 +84,10 @@ def block_to_calls(block: Block, samples: Dict[str, Sample]) -> List[DriverCallS
 
 
 def run_title(sample: Sample) -> str:
-    """Base run title. The instrument scripts append _SANS / _TRANS; the
+    """Base run title in `{sample}_{background}` form (keeps `{}_{}` when no
+    background is supplied). The instrument scripts append _SANS / _TRANS; the
     rack temperature in effect is added before that (see full_title)."""
-    return sample.name
+    return f"{{{sample.name}}}_{{{sample.background}}}"
 
 
 def full_title(title: str, temperature: Optional[float]) -> str:
@@ -138,6 +148,7 @@ def iter_all_calls(sequence) -> Iterator[Tuple[DriverCallSpec, "Step | None"]]:
 
     Yields (call, step) pairs; `step` is None for the setup call.
     """
+    assign_meas_ids(sequence.blocks, sequence.samples)
     for call in setup_calls(sequence.setup):
         yield call, None
     for step in iter_steps(sequence.blocks):
@@ -224,11 +235,20 @@ class _Renderer:
             self.setup.run_mode_blocks.get(sample.run_type.value),
         )
         text = format_call(function, kwargs)
-        self.emit(depth, f"# done, not measured: {text}" if block.done else text)
+        if block.done:
+            self.emit(depth, f"# done, not measured: {text}")
+            return
+        if sample.sample_uuid:
+            self.emit(depth, f"g.change_sample_par('ID', {str(sample.sample_uuid)!r})")
+        if block.meas_id:
+            self.emit(depth, f"g.change_sample_par('MEAS:ID', {str(block.meas_id)!r})")
+        self.emit(depth, f"g.change_sample_par('MEAS:SUBID', {str(sample.background_uuid or '')!r})")
+        self.emit(depth, text)
 
 
 def render_script(sequence, name: str = "") -> str:
     """The sequence as a genie_python script using the ISIS instrument scripts."""
+    assign_meas_ids(sequence.blocks, sequence.samples)
     profile = load_profile(sequence.setup.instrument_name)
     package = profile.scripts_package if profile else "instrument.<name>"
     function = _python_name(name or "sans_sequence")

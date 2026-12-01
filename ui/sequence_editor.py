@@ -20,7 +20,7 @@ from ..models import DEFAULT_RACKS, InstrumentSetupBlock, LoopBlock, SampleBlock
 from .block_dialogs import EnvironmentDialog, InstrumentSetupDialog, WaitDialog
 from .delegates import RepeatCountDelegate
 from .formatting import describe_estimate
-from .sequence_model import COL_STEP, COL_STATUS, SequenceTreeModel
+from .sequence_model import COL_BG_UUID, COL_MEAS_ID, COL_SAMPLE_ID, COL_STEP, COL_STATUS, SequenceTreeModel
 
 
 class SequenceEditor(QWidget):
@@ -65,8 +65,17 @@ class SequenceEditor(QWidget):
         header.setStretchLastSection(False)
         header.setSectionResizeMode(QHeaderView.ResizeToContents)
         header.setSectionResizeMode(COL_STEP, QHeaderView.Stretch)
+        header.setSectionResizeMode(COL_SAMPLE_ID, QHeaderView.Interactive)
+        header.resizeSection(COL_SAMPLE_ID, 150)
+        header.setSectionResizeMode(COL_MEAS_ID, QHeaderView.Interactive)
+        header.resizeSection(COL_MEAS_ID, 150)
+        header.setSectionResizeMode(COL_BG_UUID, QHeaderView.Interactive)
+        header.resizeSection(COL_BG_UUID, 150)
         header.setSectionResizeMode(COL_STATUS, QHeaderView.Interactive)
         header.resizeSection(COL_STATUS, 110)
+        self.view.setColumnHidden(COL_SAMPLE_ID, True)
+        self.view.setColumnHidden(COL_MEAS_ID, True)
+        self.view.setColumnHidden(COL_BG_UUID, True)
 
         self.empty_hint = QLabel(
             "Drag samples here from the sample pool, or use \u201cAdd to sequence\u201d. The sequence starts with "
@@ -94,16 +103,16 @@ class SequenceEditor(QWidget):
         self.paused_banner.setVisible(False)
 
         self._build_actions()
-        toolbar = QToolBar()
-        toolbar.setToolButtonStyle(Qt.ToolButtonTextOnly)
+        self.toolbar = QToolBar()
+        self.toolbar.setToolButtonStyle(Qt.ToolButtonTextOnly)
         for action in self._edit_actions:
             if action is None:
-                toolbar.addSeparator()
+                self.toolbar.addSeparator()
             else:
-                toolbar.addAction(action)
+                self.toolbar.addAction(action)
 
         layout = QVBoxLayout(self)
-        layout.addWidget(toolbar)
+        layout.addWidget(self.toolbar)
         layout.addWidget(self.paused_banner)
         layout.addWidget(self.view, 1)
         layout.addWidget(self.empty_hint)
@@ -194,6 +203,11 @@ class SequenceEditor(QWidget):
         if loop is not None:
             self.view.edit(self.model.index_for_block(loop))
 
+    def set_ids_visible(self, visible: bool) -> None:
+        self.view.setColumnHidden(COL_SAMPLE_ID, not visible)
+        self.view.setColumnHidden(COL_MEAS_ID, not visible)
+        self.view.setColumnHidden(COL_BG_UUID, not visible)
+
     def add_environment(self) -> None:
         if self.model.locked:
             return
@@ -202,7 +216,7 @@ class SequenceEditor(QWidget):
             return
         setpoints, equilibration = dialog.values()
         parent, row = self._insertion_point()
-        self.model.add_environment(setpoints, equilibration, parent, row)
+        self.model.add_environment(setpoints, equilibration, parent, row, new_meas_id=dialog.new_meas_id())
 
     def add_wait(self) -> None:
         if self.model.locked:
@@ -235,11 +249,19 @@ class SequenceEditor(QWidget):
             return
         if isinstance(block, SampleEnvironmentBlock):
             dialog = EnvironmentDialog(
-                self, self._racks(), block.setpoints, block.equilibration, self._temperature_range(), "Edit temperature"
+                self,
+                self._racks(),
+                block.setpoints,
+                block.equilibration,
+                self._temperature_range(),
+                "Edit temperature",
+                new_meas_id=block.new_meas_id,
             )
             if dialog.exec() == EnvironmentDialog.Accepted:
                 setpoints, equilibration = dialog.values()
-                self.model.update_block(block.id, setpoints=setpoints, equilibration=equilibration)
+                self.model.update_block(
+                    block.id, setpoints=setpoints, equilibration=equilibration, new_meas_id=dialog.new_meas_id()
+                )
         elif isinstance(block, WaitBlock):
             dialog = WaitDialog(self, block.duration, "Edit wait")
             if dialog.exec() == WaitDialog.Accepted:
