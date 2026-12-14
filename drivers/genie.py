@@ -56,6 +56,7 @@ from ..recovery import COUNTING_STATES
 from ..scriptgen import TIME_KEYWORD, format_call, full_title, measure_call
 from . import genie_common, instrument_scripts
 from .base import InstrumentDriver, ShouldAbort
+from ..security import validate_instrument_command
 
 _POLL_SECONDS = 0.5
 _BEGIN_TIMEOUT_SECONDS = 120.0
@@ -236,8 +237,9 @@ class GenieDriver(InstrumentDriver):
             for command in commands:
                 if should_abort():
                     return
+                validate_instrument_command(command)
                 self.log(f"running {command}")
-                exec(compile(command, "<instrument setup>", "exec"), namespace)  # noqa: S102 (instrument commands)
+                exec(compile(command, "<instrument setup>", "exec"), namespace)  # noqa: S102 (whitelisted instrument commands)
 
     # ---------------------------------------------------------- temperature
 
