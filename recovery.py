@@ -100,6 +100,19 @@ def remove(path: Path) -> None:
 def pid_alive(pid: Optional[int]) -> bool:
     if not pid:
         return False
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            kernel32 = ctypes.windll.kernel32
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            SYNCHRONIZE = 0x00100000
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, int(pid))
+            if handle:
+                kernel32.CloseHandle(handle)
+                return True
+            return False
+        except Exception:
+            return False
     try:
         os.kill(int(pid), 0)
     except ProcessLookupError:
@@ -115,12 +128,32 @@ def worker_running(pid: Optional[int]) -> bool:
     """A worker process of a previous session is still alive (pid not reused by something else)."""
     if not pid_alive(pid):
         return False
+    # On Linux and systems with /proc:
     cmdline = Path(f"/proc/{int(pid)}/cmdline")
     if cmdline.exists():
         try:
             return b"multiprocessing" in cmdline.read_bytes()
         except OSError:
             return True
+    # On Windows: verify process image name is python
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            kernel32 = ctypes.windll.kernel32
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if handle:
+                try:
+                    buf = ctypes.create_unicode_buffer(1024)
+                    size = wintypes.DWORD(len(buf))
+                    if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                        name = buf.value.lower()
+                        return "python" in name
+                finally:
+                    kernel32.CloseHandle(handle)
+        except Exception:
+            pass
     return True
 
 
