@@ -79,20 +79,15 @@ def _setup_signature(block: InstrumentSetupBlock) -> Tuple[Any, ...]:
     return (block.aperture, block.geometry, block.width, height, tuple(block.commands))
 
 
-def assign_meas_ids(blocks: List[Block], samples: Dict[str, Sample]) -> Dict[str, str]:
-    """Assign (and keep stable) a MEAS:ID UUID for every SampleBlock in `blocks`.
+def assign_step_meas_ids(
+    blocks: List[Block], samples: Dict[str, Sample]
+) -> Dict[Tuple[str, Tuple[int, ...]], str]:
+    """Assign condition-based MEAS:ID UUIDs for every step execution across loops.
 
-    Two steps receive the same MEAS:ID when they measure the same physical
-    sample (`sample.sample_uuid`) under the same conditions:
-      * the same rack temperature setpoint and thermal segment (by default,
-        returning to a previous temperature -- e.g. on cooling -- starts a new
-        segment unless the Temperature step has `new_meas_id=False`);
-      * the same active Instrument setup (aperture, geometry/size, extra commands).
-
-    TRANS and SANS runs of the same physical sample under the same conditions,
-    as well as repeated loop iterations, therefore share a MEAS:ID.
-    Existing `block.meas_id` values are preserved whenever the condition matches
-    so IDs stay stable across edits and save/load.
+    Returns mapping of (block_id, loop_coords) -> meas_id.
+    - SANS and TRANS runs of the same sample within the same loop cycle under identical
+      conditions share the same MEAS:ID.
+    - Each repeat cycle/iteration through a loop allocates a distinct, unique MEAS:ID.
     """
     current_temp: Dict[str, float] = {}
     current_epoch: Dict[str, int] = {}
@@ -101,9 +96,11 @@ def assign_meas_ids(blocks: List[Block], samples: Dict[str, Sample]) -> Dict[str
     setup_sig: Tuple[Any, ...] = ()
     condition_to_meas_id: Dict[Tuple[Any, ...], str] = {}
     used_meas_ids: set[str] = set()
-    result: Dict[str, str] = {}
+    result: Dict[Tuple[str, Tuple[int, ...]], str] = {}
 
-    for block in iter_blocks(blocks):
+    for step in iter_steps(blocks):
+        block = step.block
+        loop_coords = tuple(it for _, it in step.loop_path)
         if isinstance(block, InstrumentSetupBlock):
             setup_sig = _setup_signature(block)
         elif isinstance(block, SampleEnvironmentBlock):
@@ -126,10 +123,10 @@ def assign_meas_ids(blocks: List[Block], samples: Dict[str, Sample]) -> Dict[str
                 continue
             temp = current_temp.get(sample.rack)
             epoch = current_epoch.get(sample.rack, 0)
-            key = (sample.sample_uuid, temp, epoch, setup_sig)
+            key = (sample.sample_uuid, temp, epoch, setup_sig, loop_coords)
             if key in condition_to_meas_id:
                 meas_id = condition_to_meas_id[key]
-            elif block.meas_id and block.meas_id not in used_meas_ids:
+            elif not loop_coords and block.meas_id and block.meas_id not in used_meas_ids:
                 meas_id = block.meas_id
                 condition_to_meas_id[key] = meas_id
                 used_meas_ids.add(meas_id)
@@ -137,7 +134,32 @@ def assign_meas_ids(blocks: List[Block], samples: Dict[str, Sample]) -> Dict[str
                 meas_id = str(uuid.uuid4())
                 condition_to_meas_id[key] = meas_id
                 used_meas_ids.add(meas_id)
-            block.meas_id = meas_id
-            result[block.id] = meas_id
+            result[(block.id, loop_coords)] = meas_id
+            if not loop_coords:
+                block.meas_id = meas_id
 
+    return result
+
+
+def assign_meas_ids(blocks: List[Block], samples: Dict[str, Sample]) -> Dict[str, str]:
+    """Assign (and keep stable) a base MEAS:ID UUID for every SampleBlock in `blocks`.
+
+    Two steps receive the same MEAS:ID when they measure the same physical
+    sample (`sample.sample_uuid`) under the same conditions:
+      * the same rack temperature setpoint and thermal segment;
+      * the same active Instrument setup (aperture, geometry/size, extra commands).
+
+    Sets `block.meas_id` on the tree blocks and returns block.id -> meas_id for cycle 0.
+    For cycle-specific IDs across loops, use assign_step_meas_ids.
+    """
+    step_ids = assign_step_meas_ids(blocks, samples)
+    result: Dict[str, str] = {}
+    for (block_id, coords), meas_id in step_ids.items():
+        if not coords or block_id not in result:
+            result[block_id] = meas_id
+    for block in iter_blocks(blocks):
+        if isinstance(block, SampleBlock) and block.id not in result:
+            if not block.meas_id:
+                block.meas_id = str(uuid.uuid4())
+            result[block.id] = block.meas_id
     return result

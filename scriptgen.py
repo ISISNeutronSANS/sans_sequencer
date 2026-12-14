@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-from .blocktree import Step, assign_meas_ids, iter_steps
+from .blocktree import Step, assign_meas_ids, assign_step_meas_ids, iter_steps
 from .instruments.base import default_setup_block, load_profile
 from .models import (
     Block,
@@ -49,12 +49,15 @@ _RUN_METHOD = {RunType.SANS: "run_sans", RunType.TRANS: "run_trans", RunType.SAN
 RUN_TYPE_OF_METHOD = {method: run_type for run_type, method in _RUN_METHOD.items()}
 
 
-def block_to_calls(block: Block, samples: Dict[str, Sample]) -> List[DriverCallSpec]:
+def block_to_calls(
+    block: Block, samples: Dict[str, Sample], meas_id: Optional[str] = None
+) -> List[DriverCallSpec]:
     """Driver calls for one leaf block. A step marked done produces no calls."""
     if isinstance(block, SampleBlock):
         if block.done:
             return []
         sample = samples[block.sample_id]
+        id_to_use = meas_id if meas_id is not None else block.meas_id
         return [DriverCallSpec(
             method=_RUN_METHOD[sample.run_type],
             args=(
@@ -64,7 +67,7 @@ def block_to_calls(block: Block, samples: Dict[str, Sample]) -> List[DriverCallS
                 run_title(sample),
                 sample.thickness,
                 sample.sample_uuid,
-                block.meas_id,
+                id_to_use,
                 sample.background_uuid,
             ),
         )]
@@ -183,16 +186,34 @@ class _Renderer:
         self.settings = default_setup_block(self.setup.instrument_name).settings()
         self.temperatures: Dict[str, float] = {}
         self.lines: List[str] = []
+        self.step_meas_ids = assign_step_meas_ids(sequence.blocks, sequence.samples)
 
     def emit(self, depth: int, text: str) -> None:
         self.lines.append("    " * depth + text)
 
-    def blocks(self, blocks: List[Block], depth: int) -> None:
+    def blocks(
+        self,
+        blocks: List[Block],
+        depth: int,
+        loop_var: str = "",
+        meas_id_var_map: Optional[Dict[str, str]] = None,
+    ) -> None:
         for block in blocks:
             if isinstance(block, LoopBlock):
-                self.emit(depth, f"for i in range({block.repeat_count}):")
+                var = f"i{depth}"
+                var_map = dict(meas_id_var_map or {})
+                for child in block.children:
+                    if isinstance(child, SampleBlock):
+                        v_name = f"meas_ids_{child.id[:8]}"
+                        cycle_ids = [
+                            self.step_meas_ids.get((child.id, (it,)), child.meas_id or "")
+                            for it in range(block.repeat_count)
+                        ]
+                        self.emit(depth, f"{v_name} = {cycle_ids!r}")
+                        var_map[child.id] = v_name
+                self.emit(depth, f"for {var} in range({block.repeat_count}):")
                 if block.children:
-                    self.blocks(block.children, depth + 1)
+                    self.blocks(block.children, depth + 1, var, var_map)
                 else:
                     self.emit(depth + 1, "pass")
             elif isinstance(block, InstrumentSetupBlock):
@@ -211,7 +232,7 @@ class _Renderer:
             elif isinstance(block, WaitBlock):
                 self.emit(depth, _waitfor(block.duration))
             elif isinstance(block, SampleBlock):
-                self.sample(block, depth)
+                self.sample(block, depth, loop_var, meas_id_var_map)
             else:
                 raise TypeError(f"unknown block type: {type(block)!r}")
 
@@ -228,7 +249,13 @@ class _Renderer:
         for command in block.commands:
             self.emit(depth, command.strip())
 
-    def sample(self, block: SampleBlock, depth: int) -> None:
+    def sample(
+        self,
+        block: SampleBlock,
+        depth: int,
+        loop_var: str = "",
+        meas_id_var_map: Optional[Dict[str, str]] = None,
+    ) -> None:
         sample = self.sequence.samples[block.sample_id]
         title = full_title(run_title(sample), self.temperatures.get(sample.rack))
         function, kwargs = measure_call(
@@ -242,7 +269,10 @@ class _Renderer:
             return
         if sample.sample_uuid:
             self.emit(depth, f"g.change_sample_par('ID', {str(sample.sample_uuid)!r})")
-        if block.meas_id:
+        if meas_id_var_map and block.id in meas_id_var_map and loop_var:
+            v_name = meas_id_var_map[block.id]
+            self.emit(depth, f"g.change_sample_par('MEAS:ID', {v_name}[{loop_var}])")
+        elif block.meas_id:
             self.emit(depth, f"g.change_sample_par('MEAS:ID', {str(block.meas_id)!r})")
         self.emit(depth, f"g.change_sample_par('MEAS:SUBID', {str(sample.background_uuid or '')!r})")
         self.emit(depth, text)

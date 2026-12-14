@@ -76,3 +76,12 @@ def test_block_to_calls_done_step_produces_no_calls():
     sb = SampleBlock(s.id, done=True)
     calls = block_to_calls(sb, {s.id: s})
     assert calls == []
+
+
+def test_render_script_loop_cycle_meas_ids(looped_sequence):
+    script = render_script(looped_sequence)
+    # Must compile cleanly
+    assert compile(script, "<test_loop>", "exec") is not None
+    # Must contain list of cycle MEAS:IDs and loop indexing
+    assert "meas_ids_" in script
+    assert "[i1]" in script

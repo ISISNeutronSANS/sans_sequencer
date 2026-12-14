@@ -16,6 +16,7 @@ from sans_sequencer.models import (
 from sans_sequencer.blocktree import (
     Step,
     assign_meas_ids,
+    assign_step_meas_ids,
     is_done_sample_block,
     iter_blocks,
     iter_steps,
@@ -135,3 +136,35 @@ def test_assign_meas_ids_distinguishes_different_samples_and_temperatures():
     assert meas_ids[sb1_t25.id] != meas_ids[sb2_t25.id]
     # Same sample at different temperatures has different MEAS:ID
     assert meas_ids[sb1_t25.id] != meas_ids[sb1_t50.id]
+
+
+def test_assign_step_meas_ids_unique_per_loop_cycle():
+    sample_uuid = str(uuid.uuid4())
+    s_trans = Sample("S1", "A", Duration(1, DurationUnit.MINUTES), RunType.TRANS, rack="T", sample_uuid=sample_uuid)
+    s_sans = Sample("S1", "A", Duration(5, DurationUnit.MINUTES), RunType.SANS, rack="T", sample_uuid=sample_uuid)
+    samples = {s_trans.id: s_trans, s_sans.id: s_sans}
+
+    sb_trans = SampleBlock(s_trans.id)
+    sb_sans = SampleBlock(s_sans.id)
+    loop = LoopBlock(repeat_count=3, children=[sb_trans, sb_sans])
+    blocks = [InstrumentSetupBlock(), SampleEnvironmentBlock(setpoints={"T": 25.0}), loop]
+
+    step_ids = assign_step_meas_ids(blocks, samples)
+
+    # In cycle 0 (coords=(0,)), TRANS and SANS must share MEAS:ID
+    assert step_ids[(sb_trans.id, (0,))] == step_ids[(sb_sans.id, (0,))]
+
+    # In cycle 1 (coords=(1,)), TRANS and SANS must share MEAS:ID
+    assert step_ids[(sb_trans.id, (1,))] == step_ids[(sb_sans.id, (1,))]
+
+    # In cycle 2 (coords=(2,)), TRANS and SANS must share MEAS:ID
+    assert step_ids[(sb_trans.id, (2,))] == step_ids[(sb_sans.id, (2,))]
+
+    # Across cycles, MEAS:ID must be unique!
+    id_cycle_0 = step_ids[(sb_trans.id, (0,))]
+    id_cycle_1 = step_ids[(sb_trans.id, (1,))]
+    id_cycle_2 = step_ids[(sb_trans.id, (2,))]
+
+    assert id_cycle_0 != id_cycle_1
+    assert id_cycle_1 != id_cycle_2
+    assert id_cycle_0 != id_cycle_2

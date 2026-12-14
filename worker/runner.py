@@ -51,7 +51,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .. import recovery
-from ..blocktree import assign_meas_ids
+from ..blocktree import assign_meas_ids, assign_step_meas_ids
 from ..drivers.factory import get_driver
 from ..models import Block, InstrumentSetupBlock, LoopBlock, SampleBlock, SampleEnvironmentBlock, Sequence, WaitBlock
 from ..recovery import StartPoint
@@ -105,12 +105,15 @@ class _RunState:
     jump: Optional[JumpTo] = None
     # (loop id, iteration) per active loop, innermost last
     loop_stack: List[Tuple[str, int]] = field(default_factory=list)
+    step_meas_ids: Dict[Tuple[str, Tuple[int, ...]], str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         assign_meas_ids(self.sequence.blocks, self.sequence.samples)
+        self.step_meas_ids = assign_step_meas_ids(self.sequence.blocks, self.sequence.samples)
         self.reindex()
 
     def reindex(self) -> None:
+        self.step_meas_ids = assign_step_meas_ids(self.sequence.blocks, self.sequence.samples)
         index: Dict[str, Block] = {}
 
         def walk(blocks: List[Block]) -> None:
@@ -567,7 +570,9 @@ class _Executor:
 
         self._started(block.id)
         status = "completed"
-        for call in block_to_calls(block, state.sequence.samples):
+        loop_coords = tuple(it for _, it in self.state.loop_stack)
+        meas_id = self.state.step_meas_ids.get((block.id, loop_coords)) or getattr(block, "meas_id", "")
+        for call in block_to_calls(block, state.sequence.samples, meas_id=meas_id):
             if self.should_abort():
                 self._stop(block.id, kind)
             if self._interrupting():
