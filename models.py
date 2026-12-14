@@ -139,6 +139,8 @@ class SampleEnvironmentBlock(Block):
         if not setpoints:
             raise ValueError("a sample-environment block needs at least one rack setpoint")
         self.setpoints: Dict[str, float] = {str(k): float(v) for k, v in setpoints.items()}
+        if equilibration is not None and equilibration.unit not in (DurationUnit.SECONDS, DurationUnit.MINUTES):
+            raise ValueError(f"equilibration wait must be in seconds or minutes, got {equilibration.unit.value}")
         self.equilibration = equilibration
         # When True (default), returning to a previously measured temperature
         # (e.g. on cooling) allocates a new MEAS:ID. Set False to reuse the
@@ -154,6 +156,8 @@ class WaitBlock(Block):
 
     def __init__(self, duration: Duration) -> None:
         super().__init__()
+        if duration.unit not in (DurationUnit.SECONDS, DurationUnit.MINUTES):
+            raise ValueError(f"a wait must be in seconds or minutes, got {duration.unit.value}")
         self.duration = duration
 
     def accept(self, visitor: BlockVisitor) -> Any:
