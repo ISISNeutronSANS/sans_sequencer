@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sans-sequencer"
+version = "0.1.0"
+description = "A Python/Qt application to control ISIS SANS instruments and dynamically orchestrate data collection"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "PySide6>=6.0.0",
+    "pyyaml>=6.0",
+    "openpyxl>=3.0.0",
+    "pandas>=1.3.0",
+]
+
+[project.optional-dependencies]
+test = [
+    "pytest>=7.0.0",
+]
+
+[project.scripts]
+sans-sequencer = "sans_sequencer.__main__:main"
+
+[tool.setuptools]
+packages = [
+    "sans_sequencer",
+    "sans_sequencer.drivers",
+    "sans_sequencer.instruments",
+    "sans_sequencer.ui",
+    "sans_sequencer.worker",
+]
+package-dir = { "sans_sequencer" = "." }
+
+[tool.setuptools.package-data]
+"sans_sequencer.instruments" = ["*.yaml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+addopts = "-v"
+filterwarnings = [
+    "ignore::DeprecationWarning",
+]
