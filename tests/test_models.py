@@ -36,6 +36,25 @@ def test_duration_invalid_zero_or_negative():
         Duration(-5.0, DurationUnit.MINUTES)
 
 
+def test_wait_block_duration_units():
+    w_sec = WaitBlock(Duration(10.0, DurationUnit.SECONDS))
+    assert w_sec.duration.value == 10.0
+
+    w_min = WaitBlock(Duration(2.0, DurationUnit.MINUTES))
+    assert w_min.duration.value == 2.0
+
+    with pytest.raises(ValueError, match="a wait must be in seconds or minutes"):
+        WaitBlock(Duration(10.0, DurationUnit.UAMPS))
+
+
+def test_sample_environment_equilibration_units():
+    with pytest.raises(ValueError, match="equilibration wait must be in seconds or minutes"):
+        SampleEnvironmentBlock(
+            setpoints={"T": 25.0},
+            equilibration=Duration(10.0, DurationUnit.UAMPS),
+        )
+
+
 def test_normalize_rack():
     assert normalize_rack("T") == "T"
     assert normalize_rack("t") == "T"

@@ -63,6 +63,14 @@ def test_measure_call_keyword_arguments():
     assert kwargs["aperture"] == "MEDIUM"
 
 
+def test_waitfor_script_generation():
+    from sans_sequencer.scriptgen import _waitfor
+    assert _waitfor(Duration(30.0, DurationUnit.SECONDS)) == "g.waitfor_time(seconds=30)"
+    assert _waitfor(Duration(5.0, DurationUnit.MINUTES)) == "g.waitfor_time(minutes=5)"
+    with pytest.raises(ValueError, match="a wait must be in seconds or minutes"):
+        _waitfor(Duration(10.0, DurationUnit.UAMPS))
+
+
 def test_block_to_calls_done_step_produces_no_calls():
     s = Sample("Test", "A", Duration(1, DurationUnit.MINUTES), RunType.SANS)
     sb = SampleBlock(s.id, done=True)

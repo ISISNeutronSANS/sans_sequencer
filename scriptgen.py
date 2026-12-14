@@ -171,6 +171,8 @@ def _cset(block: str, value: Any) -> str:
 
 
 def _waitfor(duration: Duration) -> str:
+    if duration.unit not in (DurationUnit.SECONDS, DurationUnit.MINUTES):
+        raise ValueError(f"a wait must be in seconds or minutes, got {duration.unit.value}")
     return f"g.waitfor_time({TIME_KEYWORD[duration.unit]}={_number(duration.value)!r})"
 
 
