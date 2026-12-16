@@ -33,6 +33,7 @@ from ..scriptgen import render_script
 from ..worker.runner import SETUP_BLOCK_ID
 from .autoreduce_dialogs import AutoReduceController
 from .execution_panel import ExecutionPanel
+from .file_filters import FILTER_OPTIONS, case_insensitive_filter
 from .formatting import estimate_sequence, format_duration, format_number, format_setpoints
 from .import_wizard import ImportWizard
 from .instrument_dialog import InstrumentDialog
@@ -403,7 +404,10 @@ class MainWindow(QMainWindow):
         if not self._confirm_discard():
             return False
         if not path:
-            path, _ = QFileDialog.getOpenFileName(self, "Open sequence", self._last_dir(), sequence_io.FILE_FILTER)
+            path, _ = QFileDialog.getOpenFileName(
+                self, "Open sequence", self._last_dir(), case_insensitive_filter(sequence_io.FILE_FILTER),
+                options=FILTER_OPTIONS,
+            )
             if not path:
                 return False
         try:
@@ -423,7 +427,9 @@ class MainWindow(QMainWindow):
 
     def save_sequence_as(self) -> bool:
         suggested = str(Path(self._last_dir()) / (self.path.name if self.path else "sequence.sansseq.json"))
-        path, _ = QFileDialog.getSaveFileName(self, "Save sequence", suggested, sequence_io.FILE_FILTER)
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save sequence", suggested, case_insensitive_filter(sequence_io.FILE_FILTER), options=FILTER_OPTIONS
+        )
         if not path:
             return False
         return self._write(Path(path))

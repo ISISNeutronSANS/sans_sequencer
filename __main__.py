@@ -13,6 +13,9 @@
 Other options:
     --auto-recover   continue an interrupted run automatically (countdown) at start-up
     --no-recover     do not look for an interrupted run at start-up
+    --install-desktop-entry
+                     (Linux) add a menu entry + icon for the current user, so the
+                     taskbar shows the sequencer icon on GNOME / Wayland too
 """
 from __future__ import annotations
 
@@ -76,6 +79,12 @@ def main(argv=None) -> int:
     if "--supervise" in options:
         return supervise([a for a in argv[1:] if a != "--supervise"])
 
+    from .ui import app_icon
+
+    if "--install-desktop-entry" in options:
+        print(f"installed {app_icon.install_desktop_entry()}")
+        return 0
+
     from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication
 
@@ -83,9 +92,11 @@ def main(argv=None) -> int:
 
     _install_crash_log()
     recover = "auto" if "--auto-recover" in options else ("off" if "--no-recover" in options else "ask")
+    app_icon.set_app_identity()
     app = QApplication.instance() or QApplication(argv[:1])
     app.setApplicationName(APP_NAME)
     app.setOrganizationName("ISIS")
+    app_icon.apply_app_icon(app)
     window = MainWindow(recover=recover)
     window.show()
     if files:

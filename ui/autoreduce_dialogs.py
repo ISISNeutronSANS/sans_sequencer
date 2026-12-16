@@ -39,6 +39,7 @@ from ..autoreduce.config import (
 from ..autoreduce.manager import AutoReduceManager
 from ..autoreduce.planner import Planner, PreflightReport
 from ..models import RunType, Sequence
+from .file_filters import FILTER_OPTIONS, case_insensitive_filter
 
 KNOWN_STRATEGIES = ["standard_1d", "2d_q", "wavelength_overlap", "anisotropic_sectors", "mock_1d", "mock_2d"]
 _RED, _AMBER, _GREEN, _BLUE, _GREY = "#c62828", "#e65100", "#2e7d32", "#1565c0", "#8a8a8a"
@@ -60,7 +61,9 @@ def _folder_row(edit: QLineEdit, parent: QWidget, title: str, file_filter: Optio
 
     def browse() -> None:
         if file_filter:
-            path, _ = QFileDialog.getOpenFileName(parent, title, edit.text(), file_filter)
+            path, _ = QFileDialog.getOpenFileName(
+                parent, title, edit.text(), case_insensitive_filter(file_filter), options=FILTER_OPTIONS
+            )
         else:
             path = QFileDialog.getExistingDirectory(parent, title, edit.text())
         if path:

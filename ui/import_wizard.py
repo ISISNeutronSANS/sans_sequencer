@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QWizardPage,
 )
 
+from .file_filters import FILTER_OPTIONS, case_insensitive_filter
 from ..importer import (
     ALL_FIELDS,
     REQUIRED_FIELDS,
@@ -93,7 +94,8 @@ class _FilePage(QWizardPage):
 
     def _browse(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, "Import samples", str(Path.cwd()), "Spreadsheets (*.csv *.xlsx *.xlsm);;All files (*)"
+            self, "Import samples", str(Path.cwd()),
+            case_insensitive_filter("Spreadsheets (*.csv *.xlsx *.xlsm);;All files (*)"), options=FILTER_OPTIONS,
         )
         if path:
             self.path_edit.setText(path)
@@ -325,7 +327,9 @@ class _ValidationPage(QWizardPage):
         current = self.save_path_edit.text().strip() or self._wizard.path
         suffix = Path(self._wizard.path).suffix.lower()
         filt = "CSV (*.csv);;All files (*)" if suffix == ".csv" else "Excel (*.xlsx *.xlsm);;All files (*)"
-        path, _ = QFileDialog.getSaveFileName(self, "Save spreadsheet with Sample IDs", current, filt)
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save spreadsheet with Sample IDs", current, case_insensitive_filter(filt), options=FILTER_OPTIONS
+        )
         if path:
             self.save_path_edit.setText(path)
 
