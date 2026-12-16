@@ -60,17 +60,17 @@ class Resume:
 
 @dataclass(frozen=True)
 class Abort:
-    pass
+    save_data: bool = True
 
 
 @dataclass(frozen=True)
 class SkipStep:
-    pass
+    save_data: bool = True
 
 
 @dataclass(frozen=True)
 class SkipLoop:
-    pass
+    save_data: bool = True
 
 
 @dataclass(frozen=True)
@@ -134,3 +134,24 @@ class RunFinished:
 class RunError:
     block_id: Optional[str]
     message: str
+
+
+@dataclass(frozen=True)
+class RunRecorded:
+    """A DAE run has ended (its data is saved): used to trigger autoreduction.
+
+    `info` is what the driver reported when the run began (run_number, title,
+    mode, dae_mode, duration); `loop_info` the loop iterations it ran in."""
+
+    block_id: Optional[str]
+    info: Dict[str, Any]
+    loop_info: LoopInfo
+
+
+@dataclass(frozen=True)
+class LoopFinished:
+    """A loop has run its last iteration (or was skipped / its outer loop was).
+    `loop_info` are the iterations of the loops *around* it."""
+
+    loop_id: str
+    loop_info: LoopInfo

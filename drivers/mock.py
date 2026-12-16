@@ -44,6 +44,18 @@ class MockDriver(InstrumentDriver):
     abandoned: bool = False  # GUI gone: the simulated run is "left counting"
     settings: Dict[str, Any] = field(default_factory=dict)
     setpoints: Dict[str, float] = field(default_factory=dict)
+    # Dry runs have no DAE run numbers; set this to number the simulated runs
+    # (first_run_number, +1, ...) so that autoreduction can be exercised.
+    first_run_number: Optional[int] = None
+    _next_run: Optional[int] = field(default=None, repr=False)
+
+    def _fake_run_number(self) -> Optional[int]:
+        if self.first_run_number is None:
+            return None
+        if self._next_run is None:
+            self._next_run = int(self.first_run_number)
+        number, self._next_run = self._next_run, self._next_run + 1
+        return number
 
     def do_setup(self, config: SetupConfig, should_abort: ShouldAbort) -> None:
         self.setup = config
@@ -106,14 +118,22 @@ class MockDriver(InstrumentDriver):
         )
         note = "  # beamstop transmission monitor" if run_type == RunType.SANS_TRANS else ""
         self.log(f"would call {format_call(function, kwargs)}{note}")
+        self.discard_run = False
         self._notify_run({
-            "run_number": None,  # dry run: no DAE run
+            "run_number": self._fake_run_number(),  # dry run: no DAE run (None unless numbering is on)
             "title": title,
             "mode": run_type.value,
             "dae_mode": kwargs.get("dae"),
             "duration": {"value": duration.value, "unit": duration.unit.value},
         })
-        self._simulate_wait(duration, should_abort)
+        interrupted = self._simulate_wait(duration, should_abort)
+        save_data = not (interrupted and self.discard_run)
+        self.discard_run = False
+        if interrupted:
+            if save_data:
+                self.log("would call g.end()  # run ended early (data saved)")
+            else:
+                self.log("would call g.abort()  # run aborted (data not saved)")
         if not self.abandoned:
             self._notify_run(None)
 
@@ -122,8 +142,16 @@ class MockDriver(InstrumentDriver):
         d = info.get("duration") or {}
         duration = Duration(float(d.get("value", 1)), DurationUnit(d.get("unit", "seconds")))
         self.log(f"would wait for the run {info.get('title', '')!r} begun before the restart to finish, then end it")
+        self.discard_run = False
         self._notify_run(dict(info))
-        self._simulate_wait(duration, should_abort)
+        interrupted = self._simulate_wait(duration, should_abort)
+        save_data = not (interrupted and self.discard_run)
+        self.discard_run = False
+        if interrupted:
+            if save_data:
+                self.log("would call g.end()  # run ended early (data saved)")
+            else:
+                self.log("would call g.abort()  # run aborted (data not saved)")
         if not self.abandoned:
             self._notify_run(None)
 
@@ -136,14 +164,15 @@ class MockDriver(InstrumentDriver):
         self.log(f"would call waitfor({duration.value} {duration.unit.value})")
         self._simulate_wait(duration, should_abort)
 
-    def _simulate_wait(self, duration: Duration, should_abort: ShouldAbort) -> None:
+    def _simulate_wait(self, duration: Duration, should_abort: ShouldAbort) -> bool:
         if self.sleep_scale <= 0:
-            return
+            return bool(should_abort())
         remaining = _duration_to_seconds(duration) * self.sleep_scale
         while remaining > 0:
             if should_abort():
                 self.log("wait interrupted")
-                return
+                return True
             chunk = min(_POLL_INTERVAL_SECONDS, remaining)
             time.sleep(chunk)
             remaining -= chunk
+        return False

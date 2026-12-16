@@ -21,6 +21,9 @@ Schema history (older files are upgraded on load):
       a previous temperature allocates a new MEAS:ID).
   v7  samples may specify a `background` title (used in `{name}_{background}`
       run titles) and `background_uuid` (written to ISIS sample_pars["MEAS:SUBID"]).
+  v8  autoreduction: a top-level `autoreduce` settings object (see
+      autoreduce.config) and a loop `reduce_mode` ("each" | "add" |
+      "cumulative"). Older files get autoreduction off and "each".
 """
 from __future__ import annotations
 
@@ -33,6 +36,7 @@ from .blocktree import assign_meas_ids
 from .instruments.base import default_setup_block, load_profile
 from .models import (
     DEFAULT_RACKS,
+    REDUCE_MODES,
     Block,
     Duration,
     DurationUnit,
@@ -49,8 +53,8 @@ from .models import (
     rack_names,
 )
 
-SCHEMA_VERSION = 7
-_READABLE_VERSIONS = (1, 2, 3, 4, 5, 6, 7)
+SCHEMA_VERSION = 8
+_READABLE_VERSIONS = (1, 2, 3, 4, 5, 6, 7, 8)
 FILE_FILTER = "SANS sequence (*.sansseq.json);;JSON (*.json)"
 
 
@@ -67,6 +71,7 @@ def sequence_to_dict(sequence: Sequence) -> Dict[str, Any]:
         },
         "samples": [_sample_to_dict(s) for s in sequence.samples.values()],
         "blocks": [_block_to_dict(b) for b in sequence.blocks],
+        "autoreduce": dict(sequence.autoreduce),
     }
 
 
@@ -76,6 +81,9 @@ def sequence_from_dict(data: Dict[str, Any]) -> Sequence:
         raise ValueError(f"unsupported sequence schema_version {version!r} (expected {SCHEMA_VERSION})")
     setup = _setup_from_dict(data.get("setup", {}))
     sequence = Sequence(setup=setup, schema_version=SCHEMA_VERSION)
+    autoreduce = data.get("autoreduce")
+    if isinstance(autoreduce, dict):
+        sequence.autoreduce = json.loads(json.dumps(autoreduce))  # deep, plain-data copy
     legacy_temperatures: Dict[str, Optional[float]] = {}
     legacy_done: set = set()
     legacy_sample_uuids: Dict[tuple, str] = {}
@@ -223,6 +231,7 @@ def _block_to_dict(block: Block) -> Dict[str, Any]:
             "type": "loop",
             "id": block.id,
             "repeat_count": block.repeat_count,
+            "reduce_mode": block.reduce_mode,
             "children": [_block_to_dict(c) for c in block.children],
         }
     if isinstance(block, SampleEnvironmentBlock):
@@ -260,7 +269,9 @@ def _block_from_dict(data: Dict[str, Any], sequence: Sequence, racks: List[str])
         )
     elif kind == "loop":
         children: List[Block] = [_block_from_dict(c, sequence, racks) for c in data.get("children", [])]
-        block = LoopBlock(children=children, repeat_count=int(data["repeat_count"]))
+        mode = str(data.get("reduce_mode") or "each")
+        block = LoopBlock(children=children, repeat_count=int(data["repeat_count"]),
+                          reduce_mode=mode if mode in REDUCE_MODES else "each")
     elif kind == "environment":
         if "setpoints" in data:
             setpoints = {normalize_rack(k): float(v) for k, v in data["setpoints"].items()}

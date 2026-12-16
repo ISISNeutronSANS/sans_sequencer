@@ -58,6 +58,8 @@ class ProcessExecutionEngine(QObject):
     log_message = Signal(str, str)  # text, level
     run_finished = Signal(dict)
     run_error = Signal(object, str)  # block_id (str or None), message
+    run_recorded = Signal(object, dict, tuple)  # block_id, run info (run_number, title, mode...), loop_info
+    loop_finished = Signal(str, tuple)  # loop id, loop_info of the loops around it
 
     def __init__(self) -> None:
         super().__init__()
@@ -135,14 +137,14 @@ class ProcessExecutionEngine(QObject):
     def resume(self) -> None:
         self._cmd_queue.put(protocol.Resume())
 
-    def abort(self) -> None:
-        self._cmd_queue.put(protocol.Abort())
+    def abort(self, save_data: bool = True) -> None:
+        self._cmd_queue.put(protocol.Abort(save_data=save_data))
 
-    def skip_step(self) -> None:
-        self._cmd_queue.put(protocol.SkipStep())
+    def skip_step(self, save_data: bool = True) -> None:
+        self._cmd_queue.put(protocol.SkipStep(save_data=save_data))
 
-    def skip_loop(self) -> None:
-        self._cmd_queue.put(protocol.SkipLoop())
+    def skip_loop(self, save_data: bool = True) -> None:
+        self._cmd_queue.put(protocol.SkipLoop(save_data=save_data))
 
     # --- IPC event -> Qt signal bridging ---
 
@@ -161,5 +163,9 @@ class ProcessExecutionEngine(QObject):
             self.run_finished.emit(event.summary)
         elif isinstance(event, protocol.RunError):
             self.run_error.emit(event.block_id, event.message)
+        elif isinstance(event, protocol.RunRecorded):
+            self.run_recorded.emit(event.block_id, dict(event.info), tuple(event.loop_info))
+        elif isinstance(event, protocol.LoopFinished):
+            self.loop_finished.emit(event.loop_id, tuple(event.loop_info))
         else:
             raise TypeError(f"unhandled worker event type: {type(event)!r}")

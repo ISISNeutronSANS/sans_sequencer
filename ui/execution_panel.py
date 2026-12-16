@@ -70,6 +70,9 @@ class ExecutionPanel(QWidget):
         parent=None,
         document_path: Callable[[], Optional[str]] = lambda: None,
         scripts_path: Callable[[], Optional[str]] = lambda: None,  # InstrumentScripts folder
+        # Called before a run starts (mode, interactive): extra driver options,
+        # or None to cancel the start (the autoreduction pre-run check).
+        preflight: Callable[[str, bool], Optional[dict]] = lambda mode, interactive: {},
     ) -> None:
         super().__init__(parent)
         self._engine = engine
@@ -84,6 +87,7 @@ class ExecutionPanel(QWidget):
         self._counts: Dict[str, int] = {}
         self._document_path = document_path
         self._scripts_path = scripts_path
+        self._preflight = preflight
         self.last_run_id: Optional[str] = None
         self.current_run_id: Optional[str] = None
         # A worker that dies mid-run (crash) never sends RunFinished: watch for it.
@@ -110,12 +114,19 @@ class ExecutionPanel(QWidget):
         )
         self.pause_button.clicked.connect(self._toggle_pause)
         self.skip_step_button = QPushButton("Skip step")
-        self.skip_step_button.setToolTip("Abandon the current run and continue with the next one")
+        self.skip_step_button.setToolTip(
+            "Stop the current step and continue with the next one (asks whether to save or discard data)"
+        )
         self.skip_step_button.clicked.connect(self._skip_step)
         self.skip_loop_button = QPushButton("Skip loop")
-        self.skip_loop_button.setToolTip("Abandon the remaining iterations of the innermost active loop")
+        self.skip_loop_button.setToolTip(
+            "Stop the remaining iterations of the innermost active loop (asks whether to save or discard data)"
+        )
         self.skip_loop_button.clicked.connect(self._skip_loop)
         self.abort_button = QPushButton("Abort")
+        self.abort_button.setToolTip(
+            "Stop the sequence (asks whether to save or discard data from the current run)"
+        )
         self.abort_button.setStyleSheet("QPushButton:enabled { color: #c62828; font-weight: bold; }")
         self.abort_button.clicked.connect(self._abort)
 
@@ -224,6 +235,10 @@ class ExecutionPanel(QWidget):
             options["scripts_path"] = self._scripts_path() or ""
             if confirm and not self._confirm_live(sequence, start, adopt_run):
                 return False
+        extra = self._preflight(mode, confirm)
+        if extra is None:
+            return False
+        options.update(extra)
 
         self._running = True
         self._paused = False
@@ -302,7 +317,8 @@ class ExecutionPanel(QWidget):
         box.setInformativeText(
             "The DAE must be in SETUP. Each run is set up by the instrument scripts' do_sans() / do_trans() "
             "(DAE mode, monitors, aperture, sample position, thickness) and then counted; pausing the "
-            "sequence pauses the DAE run, and Skip/Abort end the run early (data is saved).\n\n"
+            "sequence pauses the DAE run, and Skip/Abort ask whether to save the data so far (end run) "
+            "or discard it (abort run).\n\n"
             "Make sure the sample environment and sample changer are ready. Start the live run now?"
         )
         start = box.addButton("Start live run", QMessageBox.AcceptRole)
@@ -342,35 +358,70 @@ class ExecutionPanel(QWidget):
         # what has been completed.
         self.progress.setMaximum(max(self.progress.value(), count_runs(sequence), 1))
 
+    def _ask_save_data(self, title: str, text: str) -> Optional[bool]:
+        """Ask whether to save data from the current run: True=end (save), False=abort (discard), None=cancel."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Question)
+        box.setWindowTitle(title)
+        box.setText(text)
+        box.setInformativeText(
+            "Yes ends data collection so the data collected so far is saved.\n"
+            "No aborts data collection so the data is discarded and not saved."
+        )
+        save_btn = box.addButton("Yes \u2014 save data (end run)", QMessageBox.YesRole)
+        discard_btn = box.addButton("No \u2014 discard data (abort run)", QMessageBox.NoRole)
+        cancel_btn = box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(cancel_btn)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is save_btn:
+            return True
+        if clicked is discard_btn:
+            return False
+        return None
+
     def _skip_step(self) -> None:
-        if self._running:
-            self._engine.skip_step()
-            self.append_log("Skip step requested", "warning")
+        if not self._running:
+            return
+        save_data = self._ask_save_data(
+            "Skip step",
+            "Skip the current step? Should the data collected so far be saved?",
+        )
+        if save_data is None:
+            return
+        self._engine.skip_step(save_data=save_data)
+        detail = "saving data / ending run" if save_data else "discarding data / aborting run"
+        self.append_log(f"Skip step requested ({detail})", "warning")
 
     def _skip_loop(self) -> None:
-        if self._running:
-            self._engine.skip_loop()
-            self.append_log("Skip loop requested", "warning")
+        if not self._running:
+            return
+        save_data = self._ask_save_data(
+            "Skip loop",
+            "Skip the remaining iterations of the current loop? Should the data collected so far be saved?",
+        )
+        if save_data is None:
+            return
+        self._engine.skip_loop(save_data=save_data)
+        detail = "saving data / ending run" if save_data else "discarding data / aborting run"
+        self.append_log(f"Skip loop requested ({detail})", "warning")
 
     def _abort(self) -> None:
         if not self._running:
             return
-        if self._mode == "genie":
-            answer = QMessageBox.question(
-                self,
-                "Abort live run",
-                "Stop issuing further commands to the instrument?",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No,
-            )
-            if answer != QMessageBox.Yes:
-                return
-        self._engine.abort()
+        save_data = self._ask_save_data(
+            "Abort run",
+            "Abort the sequence and stop issuing further commands? Should the data collected so far be saved?",
+        )
+        if save_data is None:
+            return
+        self._engine.abort(save_data=save_data)
         if self._paused:
             self._engine.resume()  # let the worker leave its pause loop and notice the abort
             self._paused = False
             self.paused_changed.emit(False)
-        self.append_log("Abort requested", "error")
+        detail = "saving data / ending run" if save_data else "discarding data / aborting run"
+        self.append_log(f"Abort requested ({detail})", "error")
         self.status_label.setText(self._status_prefix() + "aborting\u2026")
 
     def abort_for_shutdown(self) -> None:

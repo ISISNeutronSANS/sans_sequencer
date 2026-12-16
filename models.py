@@ -238,13 +238,25 @@ class InstrumentSetupBlock(Block):
 LEAF_BLOCK_TYPES = (SampleBlock, SampleEnvironmentBlock, WaitBlock, InstrumentSetupBlock)
 
 
+# How the SANS runs of the steps inside a loop are autoreduced:
+#   "each"       -- every run is reduced on its own (default);
+#   "add"        -- the runs of a step from all iterations are added together and
+#                   reduced once, when the loop finishes;
+#   "cumulative" -- after every iteration the runs so far are added and reduced.
+REDUCE_MODES = ("each", "add", "cumulative")
+
+
 class LoopBlock(Block):
-    def __init__(self, children: Optional[List[Block]] = None, repeat_count: int = 1) -> None:
+    def __init__(self, children: Optional[List[Block]] = None, repeat_count: int = 1,
+                 reduce_mode: str = "each") -> None:
         super().__init__()
         if repeat_count < 1:
             raise ValueError(f"repeat_count must be >= 1, got {repeat_count}")
+        if reduce_mode not in REDUCE_MODES:
+            raise ValueError(f"reduce_mode must be one of {REDUCE_MODES}, got {reduce_mode!r}")
         self.children: List[Block] = children if children is not None else []
         self.repeat_count = repeat_count
+        self.reduce_mode = reduce_mode
 
     def accept(self, visitor: BlockVisitor) -> Any:
         return visitor.visit_loop_block(self)
@@ -285,7 +297,9 @@ class Sequence:
     setup: SetupConfig = field(default_factory=SetupConfig)
     samples: Dict[str, Sample] = field(default_factory=dict)
     blocks: List[Block] = field(default_factory=list)
-    schema_version: int = 7
+    # Autoreduction settings (plain data, see autoreduce.config.AutoReduceSettings).
+    autoreduce: Dict[str, Any] = field(default_factory=dict)
+    schema_version: int = 8
 
     def add_sample(self, sample: Sample) -> None:
         self.samples[sample.id] = sample

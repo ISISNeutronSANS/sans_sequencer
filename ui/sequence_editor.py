@@ -8,6 +8,7 @@ from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QHeaderView,
+    QInputDialog,
     QLabel,
     QMenu,
     QToolBar,
@@ -20,7 +21,7 @@ from ..models import DEFAULT_RACKS, InstrumentSetupBlock, LoopBlock, SampleBlock
 from .block_dialogs import EnvironmentDialog, InstrumentSetupDialog, WaitDialog
 from .delegates import RepeatCountDelegate
 from .formatting import describe_estimate
-from .sequence_model import COL_BG_UUID, COL_MEAS_ID, COL_SAMPLE_ID, COL_STEP, COL_STATUS, SequenceTreeModel
+from .sequence_model import COL_BG_UUID, COL_MEAS_ID, COL_REDUCE, COL_SAMPLE_ID, COL_STEP, COL_STATUS, SequenceTreeModel
 
 
 class SequenceEditor(QWidget):
@@ -73,6 +74,8 @@ class SequenceEditor(QWidget):
         header.resizeSection(COL_BG_UUID, 150)
         header.setSectionResizeMode(COL_STATUS, QHeaderView.Interactive)
         header.resizeSection(COL_STATUS, 110)
+        header.setSectionResizeMode(COL_REDUCE, QHeaderView.Interactive)
+        header.resizeSection(COL_REDUCE, 130)
         self.view.setColumnHidden(COL_SAMPLE_ID, True)
         self.view.setColumnHidden(COL_MEAS_ID, True)
         self.view.setColumnHidden(COL_BG_UUID, True)
@@ -149,6 +152,11 @@ class SequenceEditor(QWidget):
         self.new_loop_action = make("New loop", self.new_loop, tip="Add an empty repeat loop")
         self.wrap_action = make("Wrap in loop", self.wrap_selection, "Ctrl+L", "Put the selected steps inside a new loop")
         self.unwrap_action = make("Unwrap loop", self.unwrap_selection, tip="Replace the selected loop by its contents")
+        self.reduce_mode_action = make(
+            "Loop autoreduction\u2026", self.choose_reduce_mode,
+            tip="How the SANS runs inside the selected loop are autoreduced: each run on its own, added over all "
+                "iterations (reduced when the loop ends), or added cumulatively after every iteration",
+        )
         self.up_action = make("Move up", lambda: self.shift_selection(-1), "Ctrl+Up")
         self.down_action = make("Move down", lambda: self.shift_selection(1), "Ctrl+Down")
         self.duplicate_action = make("Duplicate", self.duplicate_selection, "Ctrl+D")
@@ -168,6 +176,7 @@ class SequenceEditor(QWidget):
             self.new_loop_action,
             self.wrap_action,
             self.unwrap_action,
+            self.reduce_mode_action,
             None,
             self.up_action,
             self.down_action,
@@ -287,6 +296,30 @@ class SequenceEditor(QWidget):
         if isinstance(current, LoopBlock):
             self.model.unwrap_loop(current.id)
 
+    _REDUCE_CHOICES = (
+        ("each", "Reduce every run on its own"),
+        ("add", "Add the runs of each step over all iterations; reduce once when the loop ends"),
+        ("cumulative", "Add the runs so far and reduce after every iteration"),
+    )
+
+    def choose_reduce_mode(self) -> None:
+        current = self._current_block()
+        if not isinstance(current, LoopBlock) or self.model.locked:
+            return
+        labels = [label for _mode, label in self._REDUCE_CHOICES]
+        modes = [mode for mode, _label in self._REDUCE_CHOICES]
+        index = modes.index(current.reduce_mode) if current.reduce_mode in modes else 0
+        label, ok = QInputDialog.getItem(
+            self, "Loop autoreduction",
+            "How should the SANS runs inside this loop be autoreduced?\n"
+            "(Added runs need the reducer's add-runs support; the outermost adding loop decides.)",
+            labels, index, False,
+        )
+        if ok and label in labels:
+            mode = modes[labels.index(label)]
+            if self.model.set_loop_reduce_mode(current.id, mode):
+                self.message.emit(f"Loop autoreduction: {label.lower()}")
+
     def shift_selection(self, delta: int) -> None:
         current = self._current_block()
         if current is not None and self.model.shift_block(current.id, delta):
@@ -381,4 +414,5 @@ class SequenceEditor(QWidget):
         for action in (self.up_action, self.down_action):
             action.setEnabled(current is not None and not locked)
         self.unwrap_action.setEnabled(isinstance(current, LoopBlock) and not locked)
+        self.reduce_mode_action.setEnabled(isinstance(current, LoopBlock) and not locked)
         self.start_from_action.setEnabled(current is not None and self._start_from_allowed)

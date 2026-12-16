@@ -31,6 +31,7 @@ from ..recovery import StartPoint
 from ..models import InstrumentSetupBlock, LoopBlock, RunType, SampleBlock, SampleEnvironmentBlock, Sequence, WaitBlock, position_name, rack_names
 from ..scriptgen import render_script
 from ..worker.runner import SETUP_BLOCK_ID
+from .autoreduce_dialogs import AutoReduceController
 from .execution_panel import ExecutionPanel
 from .formatting import estimate_sequence, format_duration, format_number, format_setpoints
 from .import_wizard import ImportWizard
@@ -104,6 +105,10 @@ class MainWindow(QMainWindow):
         )
 
         self.engine = engine or ProcessExecutionEngine()
+        self.autoreduce = AutoReduceController(
+            lambda: self.sequence, lambda: str(self.path) if self.path else None, self,
+        )
+        self.tree_model.set_reduction_provider(self.autoreduce.describe)
         self.execution_panel = ExecutionPanel(
             self.engine,
             sequence_provider=lambda: self.sequence,
@@ -111,6 +116,8 @@ class MainWindow(QMainWindow):
             validate=self.validate_for_run,
             document_path=lambda: str(self.path) if self.path else None,
             scripts_path=self._scripts_path,
+            preflight=lambda mode, interactive: self.autoreduce.preflight(
+                mode, interactive, self, self._on_sequence_edited),
         )
 
         setup_scroll = QScrollArea()
@@ -182,6 +189,10 @@ class MainWindow(QMainWindow):
         act(run_menu, "&Live run\u2026", lambda: self.execution_panel.start_run("genie"), "Shift+F5")
         run_menu.addAction(self.editor.start_from_action)
         run_menu.addSeparator()
+        act(run_menu, "A&utoreduction settings\u2026", self.edit_autoreduce_settings)
+        act(run_menu, "&Retry waiting reductions", self.retry_reductions)
+        act(run_menu, "Open reduction &log folder", lambda: self.autoreduce.open_log_folder(self))
+        run_menu.addSeparator()
         act(run_menu, "Instrument &scripts folder\u2026", self.choose_scripts_folder)
         self.auto_recover_action = act(run_menu, "Continue &automatically after a crash", self._toggle_auto_recover)
         self.auto_recover_action.setCheckable(True)
@@ -240,6 +251,24 @@ class MainWindow(QMainWindow):
         self.execution_panel.block_started.connect(self._on_block_started)
         self.execution_panel.block_finished.connect(self.tree_model.set_block_status)
         self.execution_panel.paused_changed.connect(self._on_paused_changed)
+        self.autoreduce.status_changed.connect(self.tree_model.refresh_reduction)
+        self.autoreduce.log.connect(self.execution_panel.append_log)
+        if hasattr(self.engine, "run_recorded"):
+            self.engine.run_recorded.connect(self.autoreduce.run_recorded)
+        if hasattr(self.engine, "loop_finished"):
+            self.engine.loop_finished.connect(self.autoreduce.loop_finished)
+
+    # ---------------------------------------------------------- autoreduction
+
+    def edit_autoreduce_settings(self) -> None:
+        if self.autoreduce.edit_settings(self):
+            self._on_sequence_edited()
+            self.tree_model.refresh_reduction(None)
+
+    def retry_reductions(self) -> None:
+        count = self.autoreduce.retry()
+        self.statusBar().showMessage(
+            f"{count} waiting reductions re-checked" if count else "No reductions waiting", 5000)
 
     # --------------------------------------------------------------- document
 
@@ -725,6 +754,7 @@ class MainWindow(QMainWindow):
         self.tree_model.set_run_active(True)
         self._set_editing_locked(True)
         self._autosave_timer.start()
+        self.autoreduce.run_started(mode, continuing)
 
     def _on_paused_changed(self, paused: bool) -> None:
         if not self.execution_panel.is_running:
@@ -752,6 +782,7 @@ class MainWindow(QMainWindow):
         if status == "completed":
             self.tree_model.clear_loop_position()
         self._set_editing_locked(False)
+        self.autoreduce.run_stopped(status)
         if not self._dirty:
             self._clear_autosave()
         self.statusBar().showMessage(f"Run finished: {status}", 6000)
@@ -1036,6 +1067,7 @@ class MainWindow(QMainWindow):
                 event.ignore()
                 return
             self.execution_panel.abort_for_shutdown()
+        self.autoreduce.shutdown()
         self.engine.shutdown()
         if self.instrument_service.isRunning():
             self.instrument_service.stop()

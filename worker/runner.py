@@ -63,11 +63,13 @@ from .protocol import (
     BlockStarted,
     JumpTo,
     LogMessage,
+    LoopFinished,
     Pause,
     Paused,
     Resume,
     RunError,
     RunFinished,
+    RunRecorded,
     RunSequence,
     Shutdown,
     SkipLoop,
@@ -102,6 +104,7 @@ class _RunState:
     orphaned: bool = False
     skip_step: bool = False
     skip_loop_target: Optional[str] = None
+    discard_current_run: bool = False
     jump: Optional[JumpTo] = None
     # (loop id, iteration) per active loop, innermost last
     loop_stack: List[Tuple[str, int]] = field(default_factory=list)
@@ -266,6 +269,7 @@ def _run(command: RunSequence, cmd_queue, event_queue, parent_alive: Optional[Ca
                 cmd_queue.put(control)
                 return
             _apply_control(control, state, event_queue, checkpoint)
+            driver.discard_run = state.discard_current_run
 
     def hook(name: str, *args) -> None:
         method = getattr(driver, name, None)
@@ -286,19 +290,34 @@ def _run(command: RunSequence, cmd_queue, event_queue, parent_alive: Optional[Ca
                 time.sleep(_PAUSE_POLL_INTERVAL_SECONDS)
                 drain_commands()
                 check_parent()
-            # aborting: the driver ends the run straight from PAUSED;
-            # jumping: the run in this step is about to be ended anyway
-            if not state.stopping and state.jump is None:
+            # aborting / skipping / jumping: the run in this step is about to be
+            # ended or aborted straight from PAUSED, so do not resume counting
+            if not state.stopping and state.jump is None and not state.skip_step and state.skip_loop_target is None:
                 hook("on_resume")
             if not state.stopping:
                 checkpoint.update(state="running")
         return state.stopping
+
+    current_run: Dict[str, Any] = {}
 
     def on_run_change(info: Optional[Dict[str, Any]]) -> None:
         """Driver callback: a DAE run began (info) or ended (None)."""
         if info is not None:
             position = checkpoint.data.get("position") or {}
             info = dict(info, block_id=position.get("block_id"), began_at=recovery.now())
+            current_run.clear()
+            current_run.update(info=info, loop_info=state.loop_info())
+        elif current_run:
+            # The run has finished: emit RunRecorded only if its data was saved
+            # (not aborted/discarded by Skip or Abort).
+            began = current_run.pop("info")
+            loop_info = current_run.pop("loop_info", ())
+            current_run.clear()
+            discarded = state.discard_current_run
+            state.discard_current_run = False
+            if not discarded and began.get("run_number") not in (None, ""):
+                plain = {k: v for k, v in began.items() if isinstance(v, (str, int, float, bool, dict, type(None)))}
+                event_queue.put(RunRecorded(began.get("block_id"), plain, loop_info))
         checkpoint.update(active_run=info)
 
     driver.run_listener = on_run_change
@@ -346,11 +365,17 @@ def _apply_control(control, state: _RunState, event_queue, checkpoint: Optional[
         state.paused = False
     elif isinstance(control, Abort):
         state.aborted = True
+        if not control.save_data:
+            state.discard_current_run = True
     elif isinstance(control, SkipStep):
         state.skip_step = True
+        if not control.save_data:
+            state.discard_current_run = True
     elif isinstance(control, SkipLoop):
         if state.loop_stack:
             state.skip_loop_target = state.loop_stack[-1][0]
+            if not control.save_data:
+                state.discard_current_run = True
         else:
             event_queue.put(LogMessage("Skip Loop ignored: no active loop", level="warning"))
     elif isinstance(control, JumpTo):
@@ -524,6 +549,12 @@ class _Executor:
                 self.run_leaf(block)
 
     def run_loop(self, loop_id: str) -> None:
+        self._loop_iterations(loop_id)
+        # Reached only when the loop is over (not on abort / jump): lets the GUI
+        # reduce the runs added up over its iterations.
+        self.events.put(LoopFinished(loop_id, self.state.loop_info()))
+
+    def _loop_iterations(self, loop_id: str) -> None:
         state = self.state
         iteration = self._ff_iterations.pop(loop_id, 0)
         while True:
@@ -582,6 +613,8 @@ class _Executor:
                 status = "skipped"
                 break
         state.skip_step = False
+        state.discard_current_run = False
+        self.driver.discard_run = False
         self._finished(block.id, status, kind)
 
     def _interrupting(self) -> bool:
@@ -601,6 +634,8 @@ class _Executor:
             self._stop(block.id, kind)
         status = "skipped" if self._interrupting() else "completed"
         self.state.skip_step = False
+        self.state.discard_current_run = False
+        self.driver.discard_run = False
         self._finished(block.id, status, kind)
 
 

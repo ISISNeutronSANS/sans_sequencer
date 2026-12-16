@@ -29,6 +29,10 @@ class InstrumentDriver(ABC):
 
     run_listener: Optional[Callable[[Optional[Dict[str, Any]]], None]] = None
     expected_run: Optional[Dict[str, Any]] = None
+    # Set by the worker when Skip / Abort was requested with save_data=False:
+    # the driver aborts the in-progress DAE run (discarding data) instead of
+    # ending it. Reset once the run stops.
+    discard_run: bool = False
 
     def _notify_run(self, info: Optional[Dict[str, Any]]) -> None:
         listener = self.run_listener

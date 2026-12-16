@@ -34,11 +34,12 @@ genie's own waitfor_* calls cannot be interrupted, so counting is a short
 polling loop that calls `should_abort()`:
   * pausing the sequence pauses the DAE run that is counting (on_pause), and
     resuming the sequence resumes it (on_resume);
-  * Skip step / Skip loop / Abort end the current run early, so the data
-    counted so far is saved; a run is never left counting (on_run_finished ends
-    it if anything went wrong) -- except when the GUI has crashed (on_abandon):
-    then the run is deliberately left counting so the restarted sequencer can
-    pick it up without losing beam time.
+  * Skip step / Skip loop / Abort either end the current run early (saving the
+    data counted so far) or abort it (discarding the data via g.abort()),
+    depending on `self.discard_run`; a run is never left counting
+    (on_run_finished stops it if anything went wrong) -- except when the GUI
+    has crashed (on_abandon): then the run is deliberately left counting so the
+    restarted sequencer can pick it up without losing beam time.
 DAE modes whose instrument script has its own waitfor (e.g. polsans, which
 flips the spin state while counting) are counted by that waitfor instead; it
 cannot be interrupted, so pause / skip / abort take effect when it returns.
@@ -311,11 +312,15 @@ class GenieDriver(InstrumentDriver):
         self.log(f"{format_call(function, kwargs)}  # set up for {run_type.value}")
         getattr(self.scripts, function)(**kwargs)
         if should_abort():
+            self.discard_run = False
             self.log("run not started (interrupted)")
             return
+        self.discard_run = False
         self.log(f"begin {run_type.value} run {self.g.get_title()!r} for {duration.value:g} {duration.unit.value}")
         self.obj._begin()
         self._in_run = True
+        interrupted = False
+        save_data = True
         try:
             self._wait_for_runstate(_COUNTING_STATES, _BEGIN_TIMEOUT_SECONDS, "start counting")
             self._notify_run({
@@ -327,9 +332,11 @@ class GenieDriver(InstrumentDriver):
             })
             interrupted = self._count_until(duration, should_abort)
         finally:
-            self._end_run()
+            save_data = not (interrupted and self.discard_run)
+            self.discard_run = False
+            self._end_run(save_data=save_data)
         if interrupted:
-            self.log("run ended early (data so far saved)")
+            self.log("run ended early (data so far saved)" if save_data else "run aborted (data not saved)")
 
     def adopt_run(self, info: Dict[str, Any], should_abort: ShouldAbort) -> None:
         d = info.get("duration") or {}
@@ -342,7 +349,10 @@ class GenieDriver(InstrumentDriver):
             self.obj._dae_mode = info["dae_mode"]
         self._in_run = True
         self._paused_by_us = False
+        self.discard_run = False
         self._notify_run(dict(info))
+        interrupted = False
+        save_data = True
         try:
             if state in ("PAUSED", "PAUSING"):
                 self.log("resuming the DAE run, which was paused when the sequencer stopped")
@@ -353,9 +363,11 @@ class GenieDriver(InstrumentDriver):
             )
             interrupted = self._count_until(duration, should_abort)
         finally:
-            self._end_run()
+            save_data = not (interrupted and self.discard_run)
+            self.discard_run = False
+            self._end_run(save_data=save_data)
         if interrupted:
-            self.log("run ended early (data so far saved)")
+            self.log("run ended early (data so far saved)" if save_data else "run aborted (data not saved)")
 
     def _custom_waitfor(self) -> bool:
         mode = getattr(self.obj, "_dae_mode", None)
@@ -391,16 +403,23 @@ class GenieDriver(InstrumentDriver):
             self._sleep(self.poll_seconds)
         return False
 
-    def _end_run(self) -> None:
+    def _end_run(self, save_data: bool = True) -> None:
         if not self._in_run:
             return
         self._in_run = False
         self._paused_by_us = False
-        self.log("end run")
-        if self.obj is not None:
-            self.obj._end()  # the instrument scripts' end (custom per DAE mode where defined)
+        if save_data:
+            self.log("end run")
+            if self.obj is not None:
+                self.obj._end()  # the instrument scripts' end (custom per DAE mode where defined)
+            else:
+                self.g.end()
         else:
-            self.g.end()
+            self.log("abort run (data not saved)")
+            if self.obj is not None and hasattr(self.obj, "_abort"):
+                self.obj._abort()
+            else:
+                self.g.abort()
         self._notify_run(None)
 
     # -------------------------------------------------------------- hooks
@@ -425,8 +444,11 @@ class GenieDriver(InstrumentDriver):
 
     def on_run_finished(self, status: str) -> None:
         if self._in_run:
-            self.log(f"sequence {status}: ending the run in progress")
+            save_data = not self.discard_run
+            self.discard_run = False
+            action = "ending" if save_data else "aborting"
+            self.log(f"sequence {status}: {action} the run in progress")
             try:
-                self._end_run()
+                self._end_run(save_data=save_data)
             except Exception as exc:
-                self.log(f"could not end the run: {exc}")
+                self.log(f"could not stop the run: {exc}")

@@ -20,21 +20,27 @@ import copy
 import json
 import uuid
 from collections import Counter
-from typing import Dict, Iterable, Iterator, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from PySide6.QtCore import QAbstractItemModel, QByteArray, QMimeData, QModelIndex, Qt, Signal
 from PySide6.QtGui import QBrush, QColor, QFont
 
-from ..blocktree import assign_meas_ids, temperature_in_effect
-from ..models import Block, Duration, InstrumentSetupBlock, LoopBlock, SampleBlock, SampleEnvironmentBlock, Sequence, WaitBlock
+from ..blocktree import assign_meas_ids, iter_blocks, temperature_in_effect
+from ..models import (REDUCE_MODES, Block, Duration, InstrumentSetupBlock, LoopBlock, SampleBlock, SampleEnvironmentBlock,
+                      Sequence, WaitBlock)
 from ..scriptgen import run_title
 from .formatting import DONE_COLOUR, format_duration, format_number, format_setpoints, format_temperature
 
 BLOCK_MIME = "application/x-sans-sequencer-block-ids"
 SAMPLE_MIME = "application/x-sans-sequencer-sample-ids"
 
-COL_STEP, COL_TYPE, COL_POSITION, COL_TEMP, COL_DURATION, COL_SAMPLE_ID, COL_MEAS_ID, COL_BG_UUID, COL_STATUS = range(9)
-HEADERS = ["Step", "Type", "Rack / pos", "Temp (\u00b0C)", "Duration", "Sample ID", "Meas ID", "Background ID", "Status"]
+COL_STEP, COL_TYPE, COL_POSITION, COL_TEMP, COL_DURATION, COL_SAMPLE_ID, COL_MEAS_ID, COL_BG_UUID, COL_STATUS, COL_REDUCE = range(10)
+HEADERS = ["Step", "Type", "Rack / pos", "Temp (\u00b0C)", "Duration", "Sample ID", "Meas ID", "Background ID", "Status",
+           "Reduction"]
+_REDUCE_MODE_LABELS = {"add": "  [add runs]", "cumulative": "  [cumulative add]"}
+
+# Autoreduction status of a SampleBlock: (text, tooltip, colour) or None.
+ReductionProvider = Callable[[str], Optional[Tuple[str, str, str]]]
 
 _CURRENT_BG = QColor("#ffd966")
 _CURRENT_LOOP_BG = QColor("#fff2cc")
@@ -83,6 +89,7 @@ class SequenceTreeModel(QAbstractItemModel):
         self._run_active = False  # False: _current_loops shows where the last run stopped
         self._status: Dict[str, str] = {}
         self._temperatures: Dict[str, Optional[float]] = {}
+        self._reduction: Optional[ReductionProvider] = None
         self._rebuild_parents()
 
     # ------------------------------------------------------------------ binding
@@ -372,7 +379,8 @@ class SequenceTreeModel(QAbstractItemModel):
         if role == Qt.DisplayRole:
             if col == COL_STEP:
                 n = len(block.children)
-                return f"Repeat \u00d7 {block.repeat_count}   ({n} item{'s' if n != 1 else ''})"
+                mode = _REDUCE_MODE_LABELS.get(getattr(block, "reduce_mode", "each"), "")
+                return f"Repeat \u00d7 {block.repeat_count}   ({n} item{'s' if n != 1 else ''}){mode}"
             if col == COL_STATUS and active:
                 iteration, _count = self._current_loops[block.id]
                 prefix = "iteration" if self._run_active else "stopped in"
@@ -391,7 +399,13 @@ class SequenceTreeModel(QAbstractItemModel):
                 )
             return (
                 "Loop: double-click to change the repeat count; drop steps onto it to nest them.\n"
-                "Right-click \u2192 \u201cStart from here\u2026\u201d to run (or continue) from a chosen iteration."
+                "Right-click \u2192 \u201cStart from here\u2026\u201d to run (or continue) from a chosen iteration.\n"
+                + {
+                    "add": "Autoreduction: the SANS runs of each step are added over all iterations and reduced "
+                           "once, when the loop ends.",
+                    "cumulative": "Autoreduction: after every iteration the SANS runs of each step so far are "
+                                  "added and reduced.",
+                }.get(getattr(block, "reduce_mode", "each"), "Autoreduction: every run is reduced on its own.")
                 + where
             )
         if role == Qt.FontRole and col == COL_STEP:
@@ -408,7 +422,27 @@ class SequenceTreeModel(QAbstractItemModel):
             return font
         return None
 
+    def _reduction_data(self, block: Block, role):
+        if self._reduction is None or not isinstance(block, SampleBlock):
+            return None
+        try:
+            info = self._reduction(block.id)
+        except Exception:
+            return None
+        if not info:
+            return None
+        text, tooltip, colour = info
+        if role == Qt.DisplayRole:
+            return text
+        if role == Qt.ToolTipRole:
+            return tooltip
+        if role == Qt.ForegroundRole and colour and block.id != self._current_block_id:
+            return QBrush(QColor(colour))
+        return None
+
     def _sample_data(self, block: SampleBlock, col: int, role):
+        if col == COL_REDUCE and role in (Qt.DisplayRole, Qt.ToolTipRole, Qt.ForegroundRole):
+            return self._reduction_data(block, role)
         sample = self._sequence.samples.get(block.sample_id)
         is_current = block.id == self._current_block_id
         status = self._status.get(block.id)
@@ -795,6 +829,33 @@ class SequenceTreeModel(QAbstractItemModel):
         if block is not None:
             idx = self.index_for_block(block)
             self.dataChanged.emit(idx, idx.siblingAtColumn(COL_STATUS))
+
+    # ------------------------------------------------------------ autoreduction
+
+    def set_reduction_provider(self, provider: Optional[ReductionProvider]) -> None:
+        self._reduction = provider
+        self._emit_all_changed()
+
+    def refresh_reduction(self, block_ids: Optional[Iterable[str]] = None) -> None:
+        """Repaint the Reduction column of the given blocks (all blocks when None)."""
+        if block_ids is None:
+            block_ids = [b.id for b in iter_blocks(self._sequence.blocks)]
+        for block_id in block_ids:
+            block = self.find_block(block_id)
+            if block is not None:
+                idx = self.index_for_block(block, COL_REDUCE)
+                if idx.isValid():
+                    self.dataChanged.emit(idx, idx)
+
+    def set_loop_reduce_mode(self, loop_id: str, mode: str) -> bool:
+        block = self.find_block(loop_id)
+        if self._locked or not isinstance(block, LoopBlock) or mode not in REDUCE_MODES or block.reduce_mode == mode:
+            return False
+        block.reduce_mode = mode
+        idx = self.index_for_block(block)
+        self.dataChanged.emit(idx, idx.siblingAtColumn(COL_REDUCE))
+        self.changed.emit()
+        return True
 
     def refresh(self) -> None:
         """Re-read sample details (e.g. after the pool was edited)."""
