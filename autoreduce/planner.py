@@ -10,12 +10,16 @@ made. Its request needs:
   of the same physical sample (same MEAS:ID, else same temperature, else -- once
   nothing better can arrive -- the latest);
 * the direct beam: a given run, the TRANS run of a sample in the sequence, or
-  the reducer's default (only once the user has confirmed it);
+  none;
 * the can, from the sample's background: measured in this sequence (its SANS
   and TRANS runs, chosen like the sample transmission), else the can runs given
   for that background name in the settings (run number or XXXXXX-add), else the
-  item is blocked. With no background at all the reducer's default is used
-  (only once the user has confirmed it).
+  item is blocked. With no background at all no can is subtracted.
+
+Transmission and direct beam runs are optional: when one cannot be found (and
+none is still to be measured) the reduction is requested without it -- the
+reducer then applies no transmission correction -- and a warning is logged
+(ReductionItem.warnings).
 
 While the sequence runs ("strict"), an item whose transmission / can at the
 same temperature is still to be measured waits for it; at the end of the run
@@ -120,6 +124,7 @@ class ReductionItem:
     state: str = WAITING
     reason: str = ""
     notes: List[str] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)  # reduced, but e.g. without transmission correction
     request: Optional[Dict[str, Any]] = None
     ready_at: float = 0.0
     job_id: str = ""
@@ -131,7 +136,7 @@ class ReductionItem:
     server_done_at: float = 0.0
     last_size: int = -1
     message: str = ""
-
+    attempts: int = 0  # automatic resubmissions after "file not found" failures
     @property
     def runs(self) -> List[str]:
         return [r.run_number for r in self.records]
@@ -338,9 +343,10 @@ class Planner:
         first = item.records[0]
         latest = item.records[-1]
         notes: List[str] = []
+        warnings: List[str] = []
         problems: List[Tuple[str, str]] = []  # (state, reason)
 
-        # --- sample transmission
+        # --- sample transmission (optional)
         sample_trans: Optional[str] = None
         if first.run_type == RunType.SANS_TRANS.value:
             sample_trans = first.run_number
@@ -349,12 +355,12 @@ class Planner:
                                 f"transmission run of {first.name}")
             if pick.record is not None:
                 sample_trans = pick.record.run_number
-            _collect(pick, notes, problems)
+            _collect(pick, notes, problems, optional=True)
 
-        # --- direct beam
+        # --- direct beam (optional)
         direct: Optional[str] = None
         source = self.settings.direct_beam_source
-        if source == DIRECT_RUN:
+        if source == DIRECT_RUN and self.settings.direct_beam_run.strip():
             problem = run_spec_problem(self.settings.direct_beam_run, "direct beam run")
             if problem:
                 problems.append((BLOCKED, problem))
@@ -364,23 +370,32 @@ class Planner:
             pick = self._choose_direct(strict)
             if pick.record is not None:
                 direct = pick.record.run_number
-            _collect(pick, notes, problems)
-        elif not self.settings.direct_beam_confirmed:
-            problems.append((BLOCKED, "the reducer's default direct beam has not been confirmed"))
+            _collect(pick, notes, problems, optional=True)
+
+        if not sample_trans and not direct:
+            warnings.append("no transmission or direct beam run: no sample transmission correction")
+        elif not sample_trans:
+            warnings.append(f"no transmission run of {first.name}: no sample transmission correction")
+        elif not direct:
+            warnings.append("no direct beam run: no transmission correction")
 
         # --- can (background)
         can_run: Optional[str] = None
         can_trans: Optional[str] = None
         if first.background or first.background_uuid:
             pick_sans, pick_trans = self._choose_can(first, strict)
-            for pick in (pick_sans, pick_trans):
-                _collect(pick, notes, problems)
+            _collect(pick_sans, notes, problems)
+            _collect(pick_trans, notes, problems, optional=True)
             can_run = pick_sans.record.run_number if pick_sans.record else (pick_sans.spec or None)
             can_trans = pick_trans.record.run_number if pick_trans.record else (pick_trans.spec or None)
-        elif not self.settings.default_can_confirmed:
-            problems.append((BLOCKED, "no background given and the reducer's default can has not been confirmed"))
+            if can_run and not can_trans:
+                warnings.append(f"no can transmission run ({first.background or 'background'}): "
+                                "no can transmission correction")
+        else:
+            notes.append("no background: no can subtracted")
 
         item.notes = notes
+        item.warnings = warnings if not problems else []
         if problems:
             waiting = [reason for state, reason in problems if state == WAITING]
             blocked = [reason for state, reason in problems if state == BLOCKED]
@@ -412,7 +427,7 @@ class Planner:
 
         item.request = request
         item.state = READY
-        item.reason = "; ".join(notes)
+        item.reason = "; ".join(warnings + notes)
         if not (keep_ready_at and item.ready_at):
             item.ready_at = max(now, latest.time) + self.settings.submit_delay_seconds
         item.expected_dir = runs[0] if runs[0].upper().startswith(self.instrument) else f"{self.instrument}_{runs[0]}"
@@ -527,7 +542,7 @@ class Planner:
             report.errors.append("No output folder is set for the reduced data.")
         if not s.server_url.strip():
             report.errors.append("No reducer server URL is set.")
-        if s.direct_beam_source == DIRECT_RUN:
+        if s.direct_beam_source == DIRECT_RUN and s.direct_beam_run.strip():
             problem = run_spec_problem(s.direct_beam_run, "Direct beam run")
             report.direct_beam = f"run {normalize_run_spec(s.direct_beam_run) or '?'}"
             if problem:
@@ -536,15 +551,19 @@ class Planner:
             name = self._sample_name_for_uuid(s.direct_beam_sample_uuid)
             report.direct_beam = f"TRANS run of {name or '?'}"
             if not name:
-                report.errors.append("The direct beam sample is not in the sample list.")
+                report.warnings.append("The direct beam sample is not in the sample list: no transmission "
+                                       "corrections will be applied.")
             elif not self._planned({s.direct_beam_sample_uuid}, TRANS_TYPES) and not any(
                     r.sample_uuid == s.direct_beam_sample_uuid for r in self.records):
-                report.warnings.append(f"The direct beam sample {name} has no TRANS step in the sequence.")
+                report.warnings.append(f"The direct beam sample {name} has no TRANS step in the sequence: "
+                                       "no transmission corrections will be applied.")
         else:
-            report.direct_beam = "the reducer's default direct beam"
-            report.needs_direct_confirm = True
+            report.direct_beam = "none"
+            report.warnings.append("No direct beam run is given: reductions are requested without "
+                                   "transmission corrections.")
 
         seen: Set[str] = set()
+        no_trans: List[str] = []
         for block in self._blocks.values():
             if not isinstance(block, SampleBlock) or block.sample_id in seen:
                 continue
@@ -559,8 +578,8 @@ class Planner:
                     r.sample_uuid == sample.sample_uuid and r.run_type in TRANS_TYPES for r in self.records):
                 row.transmission = "TRANS step in sequence"
             else:
-                row.transmission = "MISSING"
-                row.problem = "no TRANS step for this sample"
+                row.transmission = "none: no transmission correction"
+                no_trans.append(sample.name)
             if sample.background or sample.background_uuid:
                 label = sample.background or "(unnamed)"
                 in_seq, _ = self.background_in_sequence(sample.background, sample.background_uuid)
@@ -568,23 +587,26 @@ class Planner:
                 if in_seq:
                     row.background = f"{label}: measured in sequence"
                 elif spec is not None:
-                    row.background = f"{label}: can {spec.can_sans}, trans {spec.can_trans or 'MISSING'}"
-                    if not spec.can_trans:
-                        row.problem = _join(row.problem, f"no can transmission run for {label}")
+                    row.background = f"{label}: can {spec.can_sans}, trans {spec.can_trans or 'none'}"
                 else:
                     row.background = f"{label}: NOT FOUND"
                     row.problem = _join(row.problem, f"set the can runs for background {label} in the settings")
             else:
-                row.background = "none: reducer default"
-                row.needs_default_can = True
-                report.default_can_samples.append(sample.name)
+                row.background = "none: no can subtracted"
             report.rows.append(row)
         if not report.rows:
             report.warnings.append("The sequence has no SANS runs to reduce.")
+        if no_trans:
+            report.warnings.append("No transmission run for " + ", ".join(no_trans)
+                                   + ": reduced without sample transmission correction.")
         return report
 
 
-def _collect(pick: _Pick, notes: List[str], problems: List[Tuple[str, str]]) -> None:
+def _collect(pick: _Pick, notes: List[str], problems: List[Tuple[str, str]], optional: bool = False) -> None:
+    """optional: a run that cannot be found (BLOCKED) is done without (the caller warns);
+    one still to be measured is still waited for."""
+    if pick.state == BLOCKED and optional:
+        return
     if pick.state != "ok":
         problems.append((pick.state, pick.reason))
     elif pick.note:

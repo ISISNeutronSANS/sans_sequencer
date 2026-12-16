@@ -129,15 +129,13 @@ def test_sample_with_in_sequence_can_waits_then_resolves():
     assert can_items[0].state == P.READY and "can_run" not in can_items[0].request
 
 
-def test_sans_trans_is_its_own_transmission_and_default_can_needs_confirmation():
+def test_sans_trans_is_its_own_transmission_and_no_background_is_reduced_without_can():
     b = sample("B", RunType.SANS_TRANS)
     blk = SampleBlock(b.id)
     pl = Planner(build([blk], [b]), settings(default_can_confirmed=False))
     [item] = Feeder(pl).run_block(blk)
-    assert item.state == P.BLOCKED and "default can" in item.reason
-    pl.update_settings(settings(default_can_confirmed=True))
-    assert pl.reresolve(now=5) == [item]
     assert item.state == P.READY and item.request["sample_trans"] == "1001"
+    assert "can_run" not in item.request and not item.warnings
 
 
 def test_external_background_and_unresolved():
@@ -158,7 +156,7 @@ def test_external_background_and_unresolved():
     assert item.request["can_run"] == "555-add" and item.request["can_trans"] == "556"
 
 
-def test_missing_transmission_is_blocked_at_end_only():
+def test_missing_transmission_waits_then_reduces_without_with_warning():
     a = sample("A", RunType.SANS)
     at = sample("A", RunType.TRANS)
     at.sample_uuid = a.sample_uuid
@@ -168,7 +166,21 @@ def test_missing_transmission_is_blocked_at_end_only():
     [item] = f.run_block(blocks[0])
     assert item.state == P.WAITING  # TRANS is planned later
     pl.finish(now=5)
-    assert item.state == P.BLOCKED and "transmission" in item.reason
+    assert item.state == P.READY and "sample_trans" not in item.request
+    assert any("transmission" in w for w in item.warnings)
+
+
+def test_no_transmission_and_no_direct_beam_still_reduced():
+    a = sample("A", RunType.SANS)
+    blk = SampleBlock(a.id)
+    pl = Planner(build([blk], [a]), settings(direct_beam_source="default", default_can_confirmed=False))
+    report = pl.preflight()
+    assert not report.errors and not report.needs_direct_confirm and not report.needs_can_confirm
+    assert any("direct beam" in w for w in report.warnings)
+    [item] = Feeder(pl).run_block(blk)
+    assert item.state == P.READY
+    assert item.request["sample_run"] == "1001" and "sample_trans" not in item.request
+    assert "sample_direct" not in item.request and item.warnings
 
 
 def test_transmission_prefers_same_temperature():
@@ -201,11 +213,8 @@ def test_direct_beam_from_sample_and_default():
     assert item.state == P.READY and item.request["sample_direct"] == "1002"
     pl2 = Planner(seq, settings(direct_beam_source="default"))
     [item2] = Feeder(pl2).run_block(blocks[0])
-    assert item2.state == P.BLOCKED and "direct beam" in item2.reason
-    assert pl2.preflight().needs_direct_confirm
-    pl2.update_settings(settings(direct_beam_source="default", direct_beam_confirmed=True))
-    pl2.reresolve(now=1)
     assert item2.state == P.READY and "sample_direct" not in item2.request and "can_direct" not in item2.request
+    assert any("direct beam" in w for w in item2.warnings)
 
 
 def _loop_seq(mode):
@@ -428,6 +437,73 @@ def test_manager_failure_and_timeout(tmp_path):
     clock.t += 200
     mgr.tick()
     assert i2.state == P.FAILED and "no output" in i2.message
+
+
+class ErrorClient(FakeClient):
+    def __init__(self, url):
+        super().__init__(url)
+        self.errors = {}
+
+    def job(self, job_id):
+        out = super().job(job_id)
+        if job_id in self.errors:
+            out["error"] = self.errors[job_id]
+        return out
+
+
+def _one_item_manager(tmp_path, **kw):
+    b = sample("B", RunType.SANS_TRANS)
+    blk = SampleBlock(b.id)
+    clock = Clock()
+    client = ErrorClient("")
+    mgr = AutoReduceManager(client_factory=lambda url: client, clock=clock)
+    mgr.start_session(build([blk], [b]), settings(output_dir=str(tmp_path), **kw), "genie", False, "exp")
+    mgr.stop()
+    mgr.record_run(blk.id, {"run_number": 1}, ())
+    mgr.tick()
+    [item] = mgr.items_for_block(blk.id)
+    assert item.state == P.SUBMITTED
+    return mgr, client, clock, item
+
+
+def _fail(client, item, error):
+    client.status[item.job_id] = "failed"
+    client.errors[item.job_id] = error
+
+
+def test_missing_file_is_retried_automatically(tmp_path):
+    mgr, client, clock, item = _one_item_manager(tmp_path, retry_missing_attempts=2, retry_missing_seconds=60)
+    for attempt in (1, 2):
+        _fail(client, item, "Could not resolve sample run '1'.")
+        mgr.tick()
+        assert item.state == P.READY and item.attempts == attempt
+        clock.t += 30
+        mgr.tick()
+        assert item.state == P.READY  # still waiting for the retry delay
+        clock.t += 31
+        mgr.tick()
+        assert item.state == P.SUBMITTED and len(client.submitted) == attempt + 1
+    _fail(client, item, "Could not resolve sample run '1'.")
+    mgr.tick()
+    assert item.state == P.FAILED  # attempts exhausted
+
+
+def test_other_failures_are_not_retried(tmp_path):
+    mgr, client, clock, item = _one_item_manager(tmp_path)
+    _fail(client, item, "Reduction raised ValueError: bad mask")
+    mgr.tick()
+    assert item.state == P.FAILED and item.attempts == 0
+
+
+def test_manual_retry_resubmits_failed(tmp_path):
+    mgr, client, clock, item = _one_item_manager(tmp_path, retry_missing_attempts=0)
+    _fail(client, item, "Could not resolve sample run '1'.")
+    mgr.tick()
+    assert item.state == P.FAILED
+    assert mgr.retry() == 1
+    assert item.state == P.READY
+    mgr.tick()
+    assert item.state == P.SUBMITTED and len(client.submitted) == 2
 
 
 def test_manager_dry_run_is_not_sent(tmp_path):

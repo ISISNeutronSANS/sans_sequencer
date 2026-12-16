@@ -198,7 +198,7 @@ class MainWindow(QMainWindow):
         run_menu.addAction(self.editor.start_from_action)
         run_menu.addSeparator()
         act(run_menu, "A&utoreduction settings\u2026", self.edit_autoreduce_settings)
-        act(run_menu, "&Retry waiting reductions", self.retry_reductions)
+        act(run_menu, "&Retry waiting / failed reductions", self.retry_reductions)
         act(run_menu, "Open reduction &log folder", lambda: self.autoreduce.open_log_folder(self))
         run_menu.addSeparator()
         act(run_menu, "Instrument &scripts folder\u2026", self.choose_scripts_folder)
@@ -277,7 +277,7 @@ class MainWindow(QMainWindow):
     def retry_reductions(self) -> None:
         count = self.autoreduce.retry()
         self.statusBar().showMessage(
-            f"{count} waiting reductions re-checked" if count else "No reductions waiting", 5000)
+            f"{count} reductions re-checked / resubmitted" if count else "No reductions waiting or failed", 5000)
 
     # ------------------------------------------------- settings & journal
 
@@ -287,12 +287,24 @@ class MainWindow(QMainWindow):
             folder = self.prefs.data_dir
             self.statusBar().showMessage(f"Data folder: {folder}" if folder else "No data folder set", 5000)
 
-    def _journal(self) -> Journal:
-        """Journal of the current sequence, in the data folder (else beside the sequence file)."""
+    def _journal_folder(self) -> str:
+        """The data folder, else beside the sequence file."""
         folder = self.prefs.usable_data_dir()
         if not folder:
             folder = str(self.path.parent) if self.path else str(self._settings.value("last_dir", str(Path.cwd())))
-        return Journal(folder, str(self.path) if self.path else None)
+        return folder
+
+    def _journal(self, continuing: bool = False) -> Journal:
+        """Journal of the current sequence run: a new date/time-stamped one per run;
+        a continued run (e.g. after a crash) carries on with the latest one."""
+        current = getattr(self, "_current_journal", None)
+        if current is not None:
+            return current
+        folder = self._journal_folder()
+        sequence_path = str(self.path) if self.path else None
+        journal = Journal.latest(folder, sequence_path) if continuing else None
+        self._current_journal = journal or Journal(folder, sequence_path)
+        return self._current_journal
 
     def _record_journal(self, block_id, info: dict, loop_info: tuple) -> None:
         if not self.prefs.journal_enabled:
@@ -312,12 +324,20 @@ class MainWindow(QMainWindow):
         self.execution_panel.append_log(f"journal: run {entry.run_number} added to {journal.txt_path}", "info")
 
     def open_journal(self) -> None:
-        journal = self._journal()
+        journal = getattr(self, "_current_journal", None) or Journal.latest(
+            self._journal_folder(), str(self.path) if self.path else None)
+        if journal is None:
+            QMessageBox.information(
+                self, "Run journal",
+                "No runs have been journalled for this sequence yet.\n\nJournals are written to\n"
+                f"{self._journal_folder()}",
+            )
+            return
         target = journal.pdf_path if journal.pdf_path.is_file() else journal.txt_path
         if not target.is_file():
             QMessageBox.information(
                 self, "Run journal",
-                f"No runs have been journalled for this sequence yet.\n\nThe journal will be written to\n{journal.txt_path}",
+                f"No runs have been journalled for this sequence run yet.\n\nThe journal will be written to\n{journal.txt_path}",
             )
             return
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
@@ -816,6 +836,13 @@ class MainWindow(QMainWindow):
         self.tree_model.set_run_active(True)
         self._set_editing_locked(True)
         self._autosave_timer.start()
+        # a new date/time-stamped journal for each sequence run
+        self._current_journal = None
+        if self.prefs.journal_enabled:
+            try:
+                self._journal(continuing)
+            except Exception:
+                self._current_journal = None
         self.autoreduce.run_started(mode, continuing)
 
     def _on_paused_changed(self, paused: bool) -> None:

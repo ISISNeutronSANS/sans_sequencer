@@ -127,7 +127,7 @@ class AutoReduceSettingsDialog(QDialog):
         self.direct_source = QComboBox()
         self.direct_source.addItem("Run number (or XXXXXX-add)", DIRECT_RUN)
         self.direct_source.addItem("TRANS run of a sample in this sequence", DIRECT_SAMPLE)
-        self.direct_source.addItem("The reducer's default (must be checked before each run)", DIRECT_DEFAULT)
+        self.direct_source.addItem("None (no transmission correction; a warning is logged)", DIRECT_DEFAULT)
         self.direct_source.setCurrentIndex(max(0, self.direct_source.findData(settings.direct_beam_source)))
         self.direct_run = QLineEdit(settings.direct_beam_run)
         self.direct_run.setPlaceholderText("e.g. 100461 or 100461-add")
@@ -189,6 +189,16 @@ class AutoReduceSettingsDialog(QDialog):
         self.delay.setSuffix(" s")
         self.delay.setValue(settings.submit_delay_seconds)
         self.delay.setToolTip("Wait this long after a run ends before requesting its reduction (data file saved)")
+        self.retry_attempts = QSpinBox()
+        self.retry_attempts.setRange(0, 100)
+        self.retry_attempts.setSuffix(" times")
+        self.retry_attempts.setValue(settings.retry_missing_attempts)
+        self.retry_attempts.setToolTip("How often a reduction that failed because a data file was not found is "
+                                       "resubmitted automatically (0: never)")
+        self.retry_wait = QDoubleSpinBox()
+        self.retry_wait.setRange(5, 3600)
+        self.retry_wait.setSuffix(" s")
+        self.retry_wait.setValue(settings.retry_missing_seconds)
         self.timeout = QDoubleSpinBox()
         self.timeout.setRange(1, 24 * 60)
         self.timeout.setSuffix(" min")
@@ -202,6 +212,8 @@ class AutoReduceSettingsDialog(QDialog):
         tform = QFormLayout(timing)
         tform.addRow("Check for output every", self.poll)
         tform.addRow("Submit after run end", self.delay)
+        tform.addRow("File not found: retry", self.retry_attempts)
+        tform.addRow("File not found: retry every", self.retry_wait)
         tform.addRow("Give up after", self.timeout)
         tform.addRow("Dry runs numbered from", self.dry_first)
         tform.addRow("", self.dry_submit)
@@ -284,7 +296,7 @@ class AutoReduceSettingsDialog(QDialog):
         s.direct_beam_run = normalize_run_spec(self.direct_run.text())
         s.direct_beam_sample_uuid = self.direct_sample.currentData() or ""
         if s.direct_beam_source == DIRECT_RUN:
-            problem = run_spec_problem(self.direct_run.text(), "Direct beam run")
+            problem = run_spec_problem(self.direct_run.text(), "Direct beam run", required=False)
             if problem:
                 problems.append(problem)
         if s.direct_beam_source == DIRECT_SAMPLE and not s.direct_beam_sample_uuid:
@@ -299,14 +311,16 @@ class AutoReduceSettingsDialog(QDialog):
                 continue
             if not can_sans and not can_trans:
                 continue  # left blank: still unresolved
-            for text, what in ((can_sans, "can SANS run"), (can_trans, "can TRANS run")):
-                problem = run_spec_problem(text, f"{name}: {what}")
+            for text, what, required in ((can_sans, "can SANS run", True), (can_trans, "can TRANS run", False)):
+                problem = run_spec_problem(text, f"{name}: {what}", required=required)
                 if problem:
                     problems.append(problem)
             backgrounds[name] = BackgroundSpec(normalize_run_spec(can_sans), normalize_run_spec(can_trans))
         s.backgrounds = backgrounds
         s.poll_seconds = self.poll.value()
         s.submit_delay_seconds = self.delay.value()
+        s.retry_missing_attempts = self.retry_attempts.value()
+        s.retry_missing_seconds = self.retry_wait.value()
         s.timeout_seconds = max(60.0, self.timeout.value() * 60.0)
         s.dry_run_first_run = self.dry_first.value()
         s.submit_dry_runs = self.dry_submit.isChecked()
@@ -392,9 +406,9 @@ class PreflightDialog(QDialog):
             values = (f"{r.name} ({r.run_type})", r.transmission, r.background, r.problem)
             for col, text in enumerate(values):
                 item = QTableWidgetItem(text)
-                if col == 3 and text or (col == 1 and r.transmission == "MISSING"):
+                if col == 3 and text:
                     item.setForeground(QColor(_RED))
-                elif col == 2 and r.needs_default_can:
+                elif col in (1, 2) and text.startswith("none"):
                     item.setForeground(QColor(_AMBER))
                 table.setItem(row, col, item)
         layout.addWidget(table, 1)
@@ -408,7 +422,7 @@ class PreflightDialog(QDialog):
             self.can_box.setStyleSheet("QCheckBox { spacing: 6px; }")
             layout.addWidget(self.can_box)
         label("Problems shown in the table do not stop the sequence: those samples wait until the runs they need "
-              "exist or the settings are corrected (Run \u2192 Retry waiting reductions).")
+              "exist or the settings are corrected (Run \u2192 Retry waiting / failed reductions).")
 
         buttons = QHBoxLayout()
         if open_settings is not None:
@@ -491,6 +505,7 @@ class AutoReduceController(QObject):
             on_log=lambda level, text: self._logged.emit(text, level),
         )
         self._armed: Optional[Dict[str, Any]] = None  # decided by the pre-run check
+        self._told_inactive = False  # "not sent for reduction" logged once per sequence run
         self._parent_widget = parent
 
     # ------------------------------------------------------------ settings
@@ -531,6 +546,7 @@ class AutoReduceController(QObject):
             self.log.emit(f"Autoreduction settings unreadable, autoreduction off: {exc}", "error")
             return {}
         if not settings.enabled:
+            self.log.emit("Autoreduction is off for this run (not enabled in the autoreduction settings)", "info")
             return {}
         sequence = self._sequence()
         simulate = mode == "mock"
@@ -587,6 +603,7 @@ class AutoReduceController(QObject):
 
     def run_started(self, mode: str, continuing: bool) -> None:
         armed, self._armed = self._armed, None
+        self._told_inactive = False
         if not armed:
             return
         path = self._document_path()
@@ -602,6 +619,10 @@ class AutoReduceController(QObject):
 
     def run_recorded(self, block_id, info: dict, loop_info: tuple) -> None:
         if not self.manager.active:
+            if not getattr(self, "_told_inactive", False):
+                self._told_inactive = True
+                self.log.emit(f"Run {info.get('run_number')} not sent for reduction: autoreduction is not active "
+                              "for this sequence run (disabled, or 'Start without' chosen at the start)", "info")
             return
         self.manager.update_sequence(self._sequence())
         self.manager.record_run(block_id, info, loop_info)

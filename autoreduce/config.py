@@ -81,7 +81,11 @@ class AutoReduceSettings:
     poll_seconds: float = 10.0
     # Wait this long after a run ends before submitting (the data file must be
     # written / archived first).
-    submit_delay_seconds: float = 20.0
+    submit_delay_seconds: float = 60.0
+    # A reduction that fails because a data file was not found (e.g. not yet
+    # copied to the archive) is resubmitted this many times, this long apart.
+    retry_missing_attempts: int = 5
+    retry_missing_seconds: float = 60.0
     # A reduction that has produced no output after this long is marked failed.
     timeout_seconds: float = 3600.0
     # Dry runs: number the simulated runs from here and, if submit_dry_runs,
@@ -109,6 +113,8 @@ class AutoReduceSettings:
         settings.poll_seconds = max(1.0, float(settings.poll_seconds or 10.0))
         settings.submit_delay_seconds = max(0.0, float(settings.submit_delay_seconds or 0.0))
         settings.timeout_seconds = max(60.0, float(settings.timeout_seconds or 3600.0))
+        settings.retry_missing_attempts = max(0, int(settings.retry_missing_attempts or 0))
+        settings.retry_missing_seconds = max(5.0, float(settings.retry_missing_seconds or 60.0))
         settings.dry_run_first_run = max(1, int(settings.dry_run_first_run or 1))
         return settings
 

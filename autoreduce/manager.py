@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import re
 import threading
 import time
 import traceback
@@ -121,6 +122,8 @@ class AutoReduceManager:
                 return
             record = self.planner.make_record(block_id, info, loop_info, self.clock())
             if record is None:
+                self._emit_log("warning", f"Run {info.get('run_number')} not sent for reduction: it could not be "
+                                          "matched to a sample step of the sequence")
                 return
             if self.log is not None and self.logging:
                 self.log.event("record", record=record.to_dict())
@@ -152,15 +155,33 @@ class AutoReduceManager:
         self._wake.set()
 
     def retry(self) -> int:
-        """Re-resolve waiting / blocked items (e.g. after changing the settings)."""
+        """Re-resolve waiting / blocked items (e.g. after changing the settings) and
+        resubmit failed ones (e.g. a data file that was not yet on the archive)."""
         changed: List[ReductionItem] = []
+        resubmitted: List[ReductionItem] = []
         with self._guard("retry"), self._lock:
             if self.planner is None:
                 return 0
             changed = self.planner.reresolve((P.WAITING, P.BLOCKED), self.clock())
-        self._report(changed)
+            now = self.clock()
+            for item in self.planner.items.values():
+                if item.state in (P.FAILED, P.UNVERIFIED) and item.request is not None:
+                    self._requeue(item, now, "resubmitted by hand")
+                    item.attempts = 0
+                    resubmitted.append(item)
+        for item in resubmitted:
+            self._emit_log("info", f"Reduction of {item.label} will be resubmitted")
+        self._report(changed + resubmitted)
         self._wake.set()
-        return len(changed)
+        return len(changed) + len(resubmitted)
+
+    def _requeue(self, item: ReductionItem, ready_at: float, message: str) -> None:
+        """Back to READY: submitted again (as a new job) at ready_at. Caller holds the lock."""
+        item.state, item.ready_at, item.message = P.READY, ready_at, message
+        item.job_id, item.server_status, item.server_done_at = "", "", 0.0
+        item.last_size, item.output_files = -1, []
+        if self.log is not None and self.logging:
+            self._safe(lambda: self.log.status(item.key, "", P.READY, message, []))
 
     # ------------------------------------------------------------ queries
 
@@ -218,6 +239,7 @@ class AutoReduceManager:
             with self._lock:
                 item.state, item.job_id, item.message = P.SIMULATED, job_id, "dry run: not sent"
             self._emit_log("info", f"Dry run: would request reduction of {item.label}: {_call_text(item.request)}")
+            self._warn(item)
             return True
         try:
             reply = client.submit(request)
@@ -234,10 +256,15 @@ class AutoReduceManager:
             item.server_status = str(reply.get("status") or "queued")
             item.message = ""
         if log is not None and self.logging:
-            self._safe(lambda: log.submitted(item.key, item.label, item.job_id, item.request or {}, item.notes,
+            self._safe(lambda: log.submitted(item.key, item.label, item.job_id, item.request or {}, item.warnings + item.notes,
                                              item.expected_names, item.submitted_at))
         self._emit_log("info", f"Reduction of {item.label} submitted (job {item.job_id})")
+        self._warn(item)
         return True
+
+    def _warn(self, item: ReductionItem) -> None:
+        if item.warnings:
+            self._emit_log("warning", f"Reduction of {item.label}: " + "; ".join(item.warnings))
 
     def _poll(self, item: ReductionItem, client: Any, log: Optional[ReductionLog], settings: AutoReduceSettings) -> bool:
         now = self.clock()
@@ -261,6 +288,15 @@ class AutoReduceManager:
             new_state = P.RUNNING
         if files and size > 0 and (status == "completed" or size == item.last_size):
             new_state, message = P.COMPLETED, ""
+        elif status == "failed" and _missing_file(error) and item.attempts < settings.retry_missing_attempts:
+            # the data file is probably not on the archive yet: try again later
+            with self._lock:
+                item.attempts += 1
+                message = (f"{error} -- retry {item.attempts}/{settings.retry_missing_attempts} "
+                           f"in {settings.retry_missing_seconds:.0f} s")
+                self._requeue(item, now + settings.retry_missing_seconds, message)
+            self._emit_log("warning", f"Reduction of {item.label} failed (data file not found?): {message}")
+            return True
         elif status == "failed":
             new_state, message = P.FAILED, error or "the reducer reported a failure"
         elif status == "completed" and now - item.server_done_at > SERVER_DONE_GRACE:
@@ -353,6 +389,8 @@ class AutoReduceManager:
         for item in items:
             if item.state == P.BLOCKED:
                 self._emit_log("warning", f"Reduction of {item.label} cannot be requested: {item.reason}")
+            elif item.state == P.WAITING:
+                self._emit_log("info", f"Reduction of {item.label} on hold: {item.reason}")
         if items:
             self._changed({i.block_id for i in items})
 
@@ -390,3 +428,12 @@ class AutoReduceManager:
 
 def _call_text(request: Optional[Dict[str, Any]]) -> str:
     return "reduce(" + ", ".join(f"{k}={v!r}" for k, v in (request or {}).items()) + ")"
+
+
+_MISSING_FILE = re.compile(r"could not resolve|not found|no such file|unable to find|cannot find|can't find|"
+                           r"does not exist|could not find|filenotfound", re.IGNORECASE)
+
+
+def _missing_file(error: str) -> bool:
+    """Whether a reducer error looks like a data file that is not there (yet)."""
+    return bool(_MISSING_FILE.search(error or ""))

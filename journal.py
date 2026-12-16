@@ -4,14 +4,16 @@ For every run whose data was saved the journal records
 
     Instrument | Run number | Title | Users | Start | End | Duration | Good uAh | RB number
 
-and is written as three files in the journal folder (Application settings):
+and is written as three files in the journal folder (Application settings), one
+set per sequence run, named with the date and time the run was started:
 
-    <sequence>_journal.csv   machine-readable; the record the other two are built from
-    <sequence>_journal.txt   aligned plain-text table (human readable)
-    <sequence>_journal.pdf   the same table as a PDF (needs Qt; written by the GUI)
+    <sequence>_journal_<YYYYMMDD_HHMMSS>.csv   machine-readable; the record the other two are built from
+    <sequence>_journal_<YYYYMMDD_HHMMSS>.txt   aligned plain-text table (human readable)
+    <sequence>_journal_<YYYYMMDD_HHMMSS>.pdf   the same table as a PDF (needs Qt; written by the GUI)
 
 The text and PDF are rebuilt from the CSV after every run, so the sequencer can be
-restarted (e.g. after a crash) and the journal simply carries on.
+restarted (e.g. after a crash) and, when the run is continued, the latest journal
+of the sequence simply carries on (Journal.latest).
 """
 from __future__ import annotations
 
@@ -99,30 +101,58 @@ def _format_uamps(value: Any) -> str:
         return ""
 
 
-def journal_stem(sequence_path: Optional[str]) -> str:
-    """'<sequence name>_journal' ('untitled_<date>_journal' for an unsaved sequence)."""
-    if sequence_path:
-        name = Path(sequence_path).name.split(".")[0]
-    else:
-        name = f"untitled_{time.strftime('%Y%m%d')}"
-    name = re.sub(r"[^\w\-]+", "_", name).strip("_") or "sequence"
-    return f"{name}_journal"
+STAMP_FORMAT = "%Y%m%d_%H%M%S"
+
+
+def _sequence_part(sequence_path: Optional[str]) -> str:
+    name = Path(sequence_path).name.split(".")[0] if sequence_path else "untitled"
+    return re.sub(r"[^\w\-]+", "_", name).strip("_") or "sequence"
+
+
+def journal_stem(sequence_path: Optional[str], started: Optional[float] = None) -> str:
+    """'<sequence name>_journal_<YYYYMMDD_HHMMSS>' ('untitled_journal_...' for an unsaved sequence)."""
+    stamp = time.strftime(STAMP_FORMAT, time.localtime(started if started is not None else time.time()))
+    return f"{_sequence_part(sequence_path)}_journal_{stamp}"
 
 
 class Journal:
-    """The journal files of one sequence."""
+    """The journal files of one run of a sequence."""
 
-    def __init__(self, folder: str | Path, sequence_path: Optional[str] = None) -> None:
+    def __init__(self, folder: str | Path, sequence_path: Optional[str] = None, started: Optional[float] = None,
+                 stem: Optional[str] = None) -> None:
         self.folder = Path(folder)
         self.sequence_path = sequence_path
-        stem = journal_stem(sequence_path)
+        self.started = time.time() if started is None else started
+        stem = stem or journal_stem(sequence_path, self.started)
         self.csv_path = self.folder / f"{stem}.csv"
         self.txt_path = self.folder / f"{stem}.txt"
         self.pdf_path = self.folder / f"{stem}.pdf"
 
+    @classmethod
+    def latest(cls, folder: str | Path, sequence_path: Optional[str] = None) -> Optional["Journal"]:
+        """The most recently written journal of this sequence in the folder, if any."""
+        folder = Path(folder)
+        prefix = f"{_sequence_part(sequence_path)}_journal"
+        pattern = re.compile(re.escape(prefix) + r"(_\d{8}_\d{6})?\.csv$")
+        try:
+            found = [p for p in folder.iterdir() if pattern.match(p.name) and p.is_file()]
+        except OSError:
+            return None
+        if not found:
+            return None
+        newest = max(found, key=lambda p: p.stat().st_mtime)
+        started = newest.stat().st_mtime
+        stamp = newest.stem[len(prefix) + 1:]
+        try:
+            started = time.mktime(time.strptime(stamp, STAMP_FORMAT))
+        except ValueError:
+            pass
+        return cls(folder, sequence_path, started, stem=newest.stem)
+
     @property
     def sequence_name(self) -> str:
-        return Path(self.sequence_path).name if self.sequence_path else "unsaved sequence"
+        name = Path(self.sequence_path).name if self.sequence_path else "unsaved sequence"
+        return f"{name}, started {time.strftime(TIME_FORMAT, time.localtime(self.started))}"
 
     # ------------------------------------------------------------ records
     def entries(self) -> List[JournalEntry]:

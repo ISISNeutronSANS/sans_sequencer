@@ -42,22 +42,29 @@ def test_genie_run_stats():
 
 
 def test_journal_files(tmp_path):
-    journal = Journal(tmp_path, str(tmp_path / "my run.sansseq.json"))
-    assert journal.txt_path.name == "my_run_journal.txt"
+    started = time.mktime((2026, 12, 16, 15, 4, 5, 0, 0, -1))
+    journal = Journal(tmp_path, str(tmp_path / "my run.sansseq.json"), started)
+    assert journal.txt_path.name == "my_run_journal_20261216_150405.txt"
     now = time.time()
     for n in (101, 102):
         journal.add(JournalEntry.from_run_info({
             "instrument": "LARMOR", "run_number": n, "title": f"sample {n}_bg", "users": "A. User",
             "began_at": now, "ended_at": now + 60, "duration_seconds": 59.6, "uamps": 1.5, "rb_number": 2410001,
         }), pdf=False)
-    # a restarted sequencer carries on with the same journal
-    again = Journal(tmp_path, str(tmp_path / "my run.sansseq.json"))
+    # a restarted sequencer continuing the run carries on with the latest journal
+    again = Journal.latest(tmp_path, str(tmp_path / "my run.sansseq.json"))
+    assert again.txt_path == journal.txt_path and again.started == started
     assert [e.run_number for e in again.entries()] == ["101", "102"]
     text = again.txt_path.read_text()
+    assert "started 2026-12-16 15:04:05" in text
+    # a new run of the sequence gets its own journal
+    other = Journal(tmp_path, str(tmp_path / "my run.sansseq.json"), started + 3600)
+    assert other.txt_path.name == "my_run_journal_20261216_160405.txt" and other.entries() == []
+    assert Journal.latest(tmp_path, str(tmp_path / "other.sansseq.json")) is None
     assert "Instrument" in text and "Good uAh" in text and "RB number" in text
     assert "sample 102_bg" in text and "0:01:00" in text and "1.500" in text and "2410001" in text
 
 
 def test_helpers():
     assert format_seconds(None) == "" and format_seconds(59.5) == "0:01:00"
-    assert journal_stem(None).startswith("untitled_")
+    assert journal_stem(None).startswith("untitled_journal_")
