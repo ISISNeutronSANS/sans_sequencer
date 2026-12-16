@@ -94,7 +94,7 @@ class _FilePage(QWizardPage):
 
     def _browse(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
-            self, "Import samples", str(Path.cwd()),
+            self, "Import samples", self._wizard.default_dir or str(Path.cwd()),
             case_insensitive_filter("Spreadsheets (*.csv *.xlsx *.xlsm);;All files (*)"), options=FILTER_OPTIONS,
         )
         if path:
@@ -399,8 +399,10 @@ class ImportWizard(QWizard):
         beamstop_transmission_monitor=None,
         instrument_name: str = "",
         initial_path: str = "",
+        default_dir: str = "",
     ) -> None:
         super().__init__(parent)
+        self.default_dir = default_dir
         self.setWindowTitle("Import samples")
         self.setWizardStyle(QWizard.ModernStyle)
         self.setOption(QWizard.NoBackButtonOnStartPage, True)

@@ -408,6 +408,7 @@ class GenieDriver(InstrumentDriver):
             return
         self._in_run = False
         self._paused_by_us = False
+        self.last_run_stats = self._run_stats() if save_data else None
         if save_data:
             self.log("end run")
             if self.obj is not None:
@@ -421,6 +422,30 @@ class GenieDriver(InstrumentDriver):
             else:
                 self.g.abort()
         self._notify_run(None)
+
+    def _run_stats(self) -> Dict[str, Any]:
+        """End-of-run values for the journal, read just before the run is ended."""
+        stats: Dict[str, Any] = {"instrument": self.instrument}
+
+        def attempt(key: str, read: Callable[[], Any]) -> None:
+            try:
+                value = read()
+            except Exception:
+                return
+            if value not in (None, ""):
+                stats[key] = value
+
+        attempt("dae_title", self.g.get_title)
+        attempt("rb_number", self.g.get_rb)
+        attempt("uamps", lambda: float(self.g.get_uamps()))
+        attempt("duration_seconds", lambda: float(genie_common.read_pv(self.g, "DAE:RUNDURATION")))
+        attempt("users", lambda: (self.g.get_dashboard() or {}).get("user"))
+        if "users" not in stats:
+            attempt("users", lambda: genie_common.read_pv(self.g, "ED:SURNAME"))
+        for key, value in list(stats.items()):
+            if isinstance(value, bytes):
+                stats[key] = value.decode("utf-8", errors="replace")
+        return stats
 
     # -------------------------------------------------------------- hooks
 

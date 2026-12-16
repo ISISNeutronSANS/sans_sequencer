@@ -6,8 +6,8 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
-from PySide6.QtCore import QSettings, Qt, QTimer
-from PySide6.QtGui import QAction, QKeySequence
+from PySide6.QtCore import QSettings, Qt, QTimer, QUrl
+from PySide6.QtGui import QAction, QDesktopServices, QKeySequence
 from PySide6.QtWidgets import (
     QFileDialog,
     QGroupBox,
@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import recovery, sequence_io
+from ..journal import Journal, JournalEntry
 from ..examples import build_example_sequence
 from ..executor import ProcessExecutionEngine
 from ..blocktree import iter_blocks
@@ -31,6 +32,7 @@ from ..recovery import StartPoint
 from ..models import InstrumentSetupBlock, LoopBlock, RunType, SampleBlock, SampleEnvironmentBlock, Sequence, WaitBlock, position_name, rack_names
 from ..scriptgen import render_script
 from ..worker.runner import SETUP_BLOCK_ID
+from .app_settings_dialog import AppPreferences, AppSettingsDialog
 from .autoreduce_dialogs import AutoReduceController
 from .execution_panel import ExecutionPanel
 from .file_filters import FILTER_OPTIONS, case_insensitive_filter
@@ -76,6 +78,7 @@ class MainWindow(QMainWindow):
         self.path: Optional[Path] = None
         self._dirty = False
         self._settings = QSettings("ISIS", "sans_sequencer")
+        self.prefs = AppPreferences(self._settings)
         # latest read of each instrument's configuration (key: instrument name)
         self._instrument_configs: dict = {}
         # crash recovery
@@ -117,6 +120,7 @@ class MainWindow(QMainWindow):
             validate=self.validate_for_run,
             document_path=lambda: str(self.path) if self.path else None,
             scripts_path=self._scripts_path,
+            default_dir=self._default_dir,
             preflight=lambda mode, interactive: self.autoreduce.preflight(
                 mode, interactive, self, self._on_sequence_edited),
         )
@@ -182,6 +186,9 @@ class MainWindow(QMainWindow):
         self.example_action = act(file_menu, "Load &example sequence", self.load_example)
         file_menu.addSeparator()
         self.recover_action = act(file_menu, "&Recover interrupted run\u2026", self.recover_from_checkpoint)
+        file_menu.addSeparator()
+        act(file_menu, "Application se&ttings\u2026", self.edit_app_settings)
+        act(file_menu, "Open run &journal", self.open_journal)
         file_menu.addSeparator()
         act(file_menu, "E&xit", self.close, QKeySequence.Quit)
 
@@ -256,6 +263,7 @@ class MainWindow(QMainWindow):
         self.autoreduce.log.connect(self.execution_panel.append_log)
         if hasattr(self.engine, "run_recorded"):
             self.engine.run_recorded.connect(self.autoreduce.run_recorded)
+            self.engine.run_recorded.connect(self._record_journal)
         if hasattr(self.engine, "loop_finished"):
             self.engine.loop_finished.connect(self.autoreduce.loop_finished)
 
@@ -270,6 +278,49 @@ class MainWindow(QMainWindow):
         count = self.autoreduce.retry()
         self.statusBar().showMessage(
             f"{count} waiting reductions re-checked" if count else "No reductions waiting", 5000)
+
+    # ------------------------------------------------- settings & journal
+
+    def edit_app_settings(self) -> None:
+        if AppSettingsDialog(self.prefs, self).exec():
+            self._settings.sync()
+            folder = self.prefs.data_dir
+            self.statusBar().showMessage(f"Data folder: {folder}" if folder else "No data folder set", 5000)
+
+    def _journal(self) -> Journal:
+        """Journal of the current sequence, in the data folder (else beside the sequence file)."""
+        folder = self.prefs.usable_data_dir()
+        if not folder:
+            folder = str(self.path.parent) if self.path else str(self._settings.value("last_dir", str(Path.cwd())))
+        return Journal(folder, str(self.path) if self.path else None)
+
+    def _record_journal(self, block_id, info: dict, loop_info: tuple) -> None:
+        if not self.prefs.journal_enabled:
+            return
+        journal = self._journal()
+        entry = JournalEntry.from_run_info(info, self.sequence.setup.instrument_name)
+        try:
+            journal.add(entry, pdf=False)
+        except OSError as exc:
+            self.execution_panel.append_log(f"could not write the run journal {journal.txt_path}: {exc}", "error")
+            return
+        if self.prefs.journal_pdf:
+            try:
+                journal.rebuild(pdf=True)
+            except Exception as exc:  # PDF is a convenience: never disturb the run
+                self.execution_panel.append_log(f"could not write the journal PDF {journal.pdf_path}: {exc}", "error")
+        self.execution_panel.append_log(f"journal: run {entry.run_number} added to {journal.txt_path}", "info")
+
+    def open_journal(self) -> None:
+        journal = self._journal()
+        target = journal.pdf_path if journal.pdf_path.is_file() else journal.txt_path
+        if not target.is_file():
+            QMessageBox.information(
+                self, "Run journal",
+                f"No runs have been journalled for this sequence yet.\n\nThe journal will be written to\n{journal.txt_path}",
+            )
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
 
     # --------------------------------------------------------------- document
 
@@ -397,8 +448,12 @@ class MainWindow(QMainWindow):
             self.set_sequence(build_example_sequence(), None)
             self._on_sequence_edited()
 
+    def _default_dir(self) -> str:
+        """Default folder for saving: the data folder (Application settings) if set."""
+        return self.prefs.usable_data_dir() or str(self._settings.value("last_dir", str(Path.cwd())))
+
     def _last_dir(self) -> str:
-        return str(self._settings.value("last_dir", str(Path.cwd())))
+        return self._default_dir()
 
     def open_sequence(self, path: Optional[str] = None) -> bool:
         if not self._confirm_discard():
@@ -458,6 +513,7 @@ class MainWindow(QMainWindow):
             racks=tuple(self._racks()),
             beamstop_transmission_monitor=profile.beamstop_transmission_monitor if profile else None,
             instrument_name=profile.name if profile else "",
+            default_dir=self._default_dir(),
         )
         if wizard.exec() != ImportWizard.Accepted or not wizard.samples:
             return
@@ -725,7 +781,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Cannot generate script", problem)
             return
         stem = self.path.name.split(".")[0] if self.path else "sans_sequence"
-        ScriptDialog(render_script(self.sequence, stem), f"{stem}.py", self).exec()
+        ScriptDialog(render_script(self.sequence, stem), str(Path(self._default_dir()) / f"{stem}.py"), self).exec()
 
     def _describe_block(self, block_id: str) -> Optional[str]:
         block = self.tree_model.find_block(block_id)

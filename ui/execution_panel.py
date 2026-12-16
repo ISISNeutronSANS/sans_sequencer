@@ -4,6 +4,7 @@ from __future__ import annotations
 import importlib.util
 import uuid
 from datetime import datetime
+from pathlib import Path
 from typing import Callable, Dict, Optional
 
 from PySide6.QtCore import Qt, QTimer, Signal
@@ -73,6 +74,7 @@ class ExecutionPanel(QWidget):
         # Called before a run starts (mode, interactive): extra driver options,
         # or None to cancel the start (the autoreduction pre-run check).
         preflight: Callable[[str, bool], Optional[dict]] = lambda mode, interactive: {},
+        default_dir: Callable[[], str] = lambda: "",  # default folder for saving the run log
     ) -> None:
         super().__init__(parent)
         self._engine = engine
@@ -88,6 +90,7 @@ class ExecutionPanel(QWidget):
         self._document_path = document_path
         self._scripts_path = scripts_path
         self._preflight = preflight
+        self._default_dir = default_dir
         self.last_run_id: Optional[str] = None
         self.current_run_id: Optional[str] = None
         # A worker that dies mid-run (crash) never sends RunFinished: watch for it.
@@ -512,7 +515,9 @@ class ExecutionPanel(QWidget):
 
     def _save_log(self) -> None:
         path, _ = QFileDialog.getSaveFileName(
-            self, "Save run log", f"sans_run_{datetime.now():%Y%m%d_%H%M%S}.log", "Log files (*.log *.txt)"
+            self, "Save run log",
+            str(Path(self._default_dir() or ".") / f"sans_run_{datetime.now():%Y%m%d_%H%M%S}.log"),
+            "Log files (*.log *.txt)",
         )
         if path:
             with open(path, "w", encoding="utf-8") as f:

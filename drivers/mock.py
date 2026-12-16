@@ -135,6 +135,7 @@ class MockDriver(InstrumentDriver):
             else:
                 self.log("would call g.abort()  # run aborted (data not saved)")
         if not self.abandoned:
+            self.last_run_stats = self._run_stats(duration) if save_data else None
             self._notify_run(None)
 
     def adopt_run(self, info: Dict[str, Any], should_abort: ShouldAbort) -> None:
@@ -153,7 +154,19 @@ class MockDriver(InstrumentDriver):
             else:
                 self.log("would call g.abort()  # run aborted (data not saved)")
         if not self.abandoned:
+            self.last_run_stats = self._run_stats(duration) if save_data else None
             self._notify_run(None)
+
+    def _run_stats(self, duration: Duration) -> Dict[str, Any]:
+        """Simulated end-of-run values for the journal (dry runs)."""
+        seconds = _duration_to_seconds(duration)
+        return {
+            "instrument": self.setup.instrument_name or "",
+            "users": "dry run",
+            "rb_number": "0",
+            "duration_seconds": seconds,
+            "uamps": duration.value if duration.unit == DurationUnit.UAMPS else seconds * 40.0 / 3600.0,
+        }
 
     def on_abandon(self) -> None:
         self.call_trace.append(("on_abandon", ()))

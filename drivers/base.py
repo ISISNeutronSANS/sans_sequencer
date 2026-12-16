@@ -33,6 +33,10 @@ class InstrumentDriver(ABC):
     # the driver aborts the in-progress DAE run (discarding data) instead of
     # ending it. Reset once the run stops.
     discard_run: bool = False
+    # Set by the driver just before it reports a saved run as ended
+    # (run_listener(None)): end-of-run values for the run journal -- any of
+    # dae_title, users, rb_number, uamps (good uA.h), duration_seconds, instrument.
+    last_run_stats: Optional[Dict[str, Any]] = None
 
     def _notify_run(self, info: Optional[Dict[str, Any]]) -> None:
         listener = self.run_listener

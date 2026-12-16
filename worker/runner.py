@@ -304,7 +304,7 @@ def _run(command: RunSequence, cmd_queue, event_queue, parent_alive: Optional[Ca
         """Driver callback: a DAE run began (info) or ended (None)."""
         if info is not None:
             position = checkpoint.data.get("position") or {}
-            info = dict(info, block_id=position.get("block_id"), began_at=recovery.now())
+            info = dict(info, block_id=position.get("block_id"), began_at=info.get("began_at") or recovery.now())
             current_run.clear()
             current_run.update(info=info, loop_info=state.loop_info())
         elif current_run:
@@ -315,7 +315,11 @@ def _run(command: RunSequence, cmd_queue, event_queue, parent_alive: Optional[Ca
             current_run.clear()
             discarded = state.discard_current_run
             state.discard_current_run = False
+            stats = getattr(driver, "last_run_stats", None) or {}
+            driver.last_run_stats = None
             if not discarded and began.get("run_number") not in (None, ""):
+                # end-of-run values (title as actually set, users, RB, uA.h, ...) for the journal
+                began = dict(began, **stats, ended_at=recovery.now())
                 plain = {k: v for k, v in began.items() if isinstance(v, (str, int, float, bool, dict, type(None)))}
                 event_queue.put(RunRecorded(began.get("block_id"), plain, loop_info))
         checkpoint.update(active_run=info)
